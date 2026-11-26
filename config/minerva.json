@@ -1,0 +1,26 @@
+{
+  "_comment": "MINERvA MC/Data config for tuple_dumper.py (--config config/minerva.json). Keys are matched most-specific first: 'full/tree/path:leaf', then 'treename:leaf', then bare 'leaf' (applies to that leaf in every tree). 'overrides' fields: 'min' and/or 'max' (axis bounds; outside -> under/overflow, which hides sentinel values), 'nbins', and 'logy' (read by overlay.py only). 'ignore' is a list of leaves to skip entirely (same key forms). Edit these to taste after looking at the first set of PDFs.",
+  "_help_top_level": "'nbins' sets the default number of bins for all float leaves (overrides the -n flag); per-leaf 'nbins' still wins.",
+
+  "nbins": 100,
+  
+  "floor":-9999,
+    
+  "ignore": [
+    // "ev_run",
+    // "ev_subrun",
+    // "ev_detector",
+    // "ev_gate",
+    // "ev_global_gate",
+    // "ev_gps_time_sec",
+    // "ev_gps_time_usec",
+    // "ev_triggerType",
+    // "mc_run",
+    // "mc_subrun",
+    // "mc_nthEvtInSpill",
+    // "batch_structure"
+  ],
+
+  "overrides": {
+  }
+}

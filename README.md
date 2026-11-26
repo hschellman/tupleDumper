@@ -1,0 +1,194 @@
+<!-- modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-26 at 20:08 UTC -->
+# tupleDumper
+
+Histogram every scalar float/integer leaf of every tree ("tuple") in two
+inputs, with **shared binning** so the two samples can be overlaid, then draw
+the overlays to PDF.
+
+Each input is either a single `.root` file or a `.txt` file listing many
+`.root` files, one per line, which are **chained** together (RDataFrame reads
+the list as one dataset, the modern equivalent of a `TChain`).
+
+Built for the DUNE low-energy (SNB) tpstream samples, where you typically
+compare an **ES** (elastic-scattering) file against a **CC** (charged-current)
+file, but works for any such pair (e.g. a MINERvA MC list vs a Data list).
+Trees nested inside `TDirectory`s are found automatically, and leaves that
+exist in only one input are simply histogrammed there and skipped in the
+overlay.
+
+## Contents
+
+| Path | What it does |
+|------|--------------|
+| `setup.sh` | Activates the `cltest` conda env and exports `THENEWESFILE` / `THENEWCCFILE`. **Edit the dir paths first.** `source` it **once per session**. |
+| `python/tuple_dumper.py` | Reads the two inputs, writes one `<label>_<tree>.root` per input per tree, each holding one histogram per scalar numeric leaf. |
+| `python/overlay.py` | Pairs the `es_*`/`cc_*` outputs and writes one `<tree>_overlay.pdf` per tree, the two samples overlaid. |
+| `config/dune_escc.json`, `config/minerva.json` | Per-leaf range/bin overrides + `ignore` lists for the two samples (e.g. to clip `-99999` sentinels). |
+| `scripts/run_escc_test.sh` | Dumps **and** draws the DUNE ES vs CC files into a fresh timestamped run dir `test/escc/<UTC>/{root,pdf,config}`. |
+| `scripts/run_minerva_tests.sh` | Same for the MINERvA list files → `test/minerva/<UTC>/{root,pdf,config}`. |
+| `scripts/draw_escc.sh`, `scripts/draw_minerva.sh` | **Re-draw only**: rebuild the overlay PDFs from an already-dumped run dir, without repeating the (slow) dump. Default to the newest run; `draw_escc.sh <run>` picks one. |
+| `test/*.txt` | Example input list files (MINERvA MC and Data) used by `run_minerva_tests.sh`. |
+
+## Requirements
+
+ROOT 6.40 with PyROOT, provided by the `cltest` conda environment. `setup.sh`
+activates it for you; `source` it **once per session**.
+
+## Quick test
+
+With the environment active, run one of the bundled end-to-end tests:
+
+```bash
+source setup.sh                 # once per session
+
+# DUNE ES vs CC (single files via $THENEWESFILE / $THENEWCCFILE, + config):
+scripts/run_escc_test.sh        # or: scripts/run_escc_test.sh 0   (all entries)
+#   -> test/escc/<UTC>/{root,pdf,config}/   (a fresh timestamped run dir)
+
+# MINERvA MC vs Data (chained .txt list files in test/):
+scripts/run_minerva_tests.sh    # or: scripts/run_minerva_tests.sh 50000  (limit)
+#   -> test/minerva/<UTC>/{root,pdf,config}/
+
+# Re-draw the overlays of the newest run (or a named one) WITHOUT re-dumping:
+scripts/draw_escc.sh                       # newest test/escc/<UTC> run
+scripts/draw_escc.sh test/escc/<UTC>       # a specific run
+scripts/draw_escc.sh test/escc/<UTC> config/my_ranges.json   # + a config
+```
+
+Both scripts run with `--omit_sz --autoscale` (and the ES/CC one applies the
+`floor: -9999` from its config), and the overlays use `--autoscaleY`. Each
+takes an optional entry-limit argument and refuses to run if
+`setup.sh` has not been sourced this session.
+
+## Calling sequence
+
+```bash
+# 0. One-time: edit setup.sh so THENEWESDIR / THENEWCCDIR point at your files,
+#    then load the environment + file paths into your shell.
+source setup.sh
+
+# 1. First pass: dump with the starter config (automatic ranges for anything
+#    not named there). Every run also writes out/binning_found_<UTC>.json -- a
+#    timestamped, config-format record of the exact binning it used.
+python python/tuple_dumper.py \
+       --input1=$THENEWESFILE --input2=$THENEWCCFILE \
+       --label1=es --label2=cc --limit=50000 \
+       --config config/dune_escc.json -o out
+
+# 2. Make the overlay PDFs (normalized, so shapes compare despite
+#    different statistics).
+python python/overlay.py --indir out --label1=es --label2=cc --norm -o out/pdfs
+
+# 3. Find sentinel-polluted ranges in the newest emitted config, and which leaves:
+latest=$(ls -t out/binning_found_*.json | head -1)
+grep -B2 -E '"min": -9{3,}' "$latest"
+#    Copy it and edit those "min"/"max" values (and add any leaves to "ignore",
+#    or "logy"/"logx": true for wide-range leaves):
+cp "$latest" config/ranges.json
+#    ... edit config/ranges.json ...
+
+# 4. Re-run BOTH steps with the edited config so ranges are fixed and shared:
+python python/tuple_dumper.py \
+       --input1=$THENEWESFILE --input2=$THENEWCCFILE \
+       --label1=es --label2=cc --limit=50000 \
+       --config config/ranges.json -o out
+python python/overlay.py --indir out --label1=es --label2=cc --norm \
+       --config config/ranges.json -o out/pdfs
+
+# 5. When happy, drop --limit for the full-statistics run. The same
+#    config/ranges.json can also be reused on a THIRD input file later.
+#    (Reads the 120-180M-entry TP trees fully twice; minutes-scale,
+#     multithreaded.)
+python python/tuple_dumper.py \
+       --input1=$THENEWESFILE --input2=$THENEWCCFILE \
+       --label1=es --label2=cc \
+       --config config/ranges.json -o out
+python python/overlay.py --indir out --label1=es --label2=cc --norm \
+       --config config/ranges.json -o out/pdfs
+```
+
+## `tuple_dumper.py` options
+
+| Option | Meaning |
+|--------|---------|
+| `--input1`, `--input2` | The two inputs. Each is either a `.root` file or a `.txt` file listing one `.root` file per line (chained). Default to `$THENEWESFILE` / `$THENEWCCFILE`. |
+| `--label1`, `--label2` | Output filename prefixes (default: a shortened form of each filename). Use short tags like `es` / `cc`. |
+| `--limit N` | Read at most `N` entries per tuple (0 = all). A limit disables multithreading. Handy for quick looks at the huge TP trees. |
+| `-o`, `--outdir` | Output directory (default: `$PWD`). |
+| `-n`, `--nbins` | Bins for floating-point leaves (default: 100). |
+| `--config FILE` | JSON per-leaf range/bin overrides + `ignore`/`floor` (see `config/dune_escc.json`, `config/minerva.json`). |
+| `--save-ranges FILE` | Where to write the binning actually used (default: `<outdir>/binning_found.json`). A UTC timestamp is inserted before `.json`. `none` disables it. |
+| `--floor X` | Require every leaf value be **strictly > X** before ranging/filling, so sentinels like `-9999` are dropped entirely (not just hidden in underflow). Overrides a `floor` in `--config`. |
+| `--autoscale` | Set each leaf's axis to **mean ± 5·stddev** (over both files, clamped to the data range) instead of the full range. Leaves with an explicit `min`/`max` in `--config` are left as configured. Off by default (full range). |
+| `--omit_sz` | Skip leaves whose name ends in `_sz` (array-size counters). |
+
+Output files are named `<label>_<treename>.root` (the directory path of a
+nested tree is stripped to just its short name). Shared binning is computed
+from the **combined** min/max of each leaf across *both* files, so the same
+leaf has identical axes in the two outputs.
+
+Every run also writes **`binning_found_<UTC>.json`** (in the output dir): a
+timestamped, config-format record of the exact binning used, keyed by
+`tree/path:leaf`, with a `created` field. The timestamp means successive runs
+keep distinct versions (`ls -t …/binning_found_*.json` for the newest). Grep
+it for sentinel-polluted ranges (`grep -B2 '"min": -9999' …`), edit the
+offending `min`/`max`, and feed it back with `--config` — on the same files
+or a third one — to apply those ranges verbatim.
+
+## `overlay.py` options
+
+| Option | Meaning |
+|--------|---------|
+| `--indir` | Directory holding the `*_<tree>.root` files (default: `.`). |
+| `--label1`, `--label2` | Prefixes to pair (default: `es` / `cc`). |
+| `-o`, `--outdir` | Where to write the PDFs (default: `--indir`). |
+| `--norm` | Normalize each histogram to unit area (compare shapes). |
+| `--config FILE` | Reads `logy` / `logx` per leaf from the same config file. |
+| `--grid-threshold N` | Tuples with more than `N` histograms (default 100) are packed 4-per-page in a 2×2 landscape grid; smaller ones stay one-per-page. |
+| `--autoscaleY` | Auto log-Y per plot when one bin is > 5× every other bin (so a spike doesn't bury the structure). Still honors `logy` from the config. |
+
+## Config file format
+
+Two ready-made configs ship in `config/`: **`dune_escc.json`** and
+**`minerva.json`**. A run's emitted `binning_found.json` is the same format.
+
+Configs may contain `//` and `/* */` **comments** (and trailing commas), so you
+can comment leaves in/out. This uses [`commentjson`](https://pypi.org/project/commentjson/)
+if it is installed (`conda install -c conda-forge commentjson` or `pip install
+commentjson`); without it, a built-in fallback strips the comments.
+
+Keys are matched **most-specific first**:
+
+```
+"triggerAna/mcneutrinos:qsqr"   # exact tree path + leaf
+"mcneutrinos:qsqr"              # tree short name + leaf
+"qsqr"                          # bare leaf: applies in every tree
+```
+
+Top-level keys:
+
+| Key | Effect |
+|-----|--------|
+| `nbins` | Default bin count for all float leaves (overrides `-n`); a per-leaf `nbins` still wins. |
+| `floor` | Global floor cut (same as `--floor`): drop entries with any leaf `<= floor` before ranging/filling. `--floor` on the command line overrides this. |
+| `ignore` | List of leaf keys (any of the three forms above) to skip entirely — not ranged, not histogrammed. |
+| `overrides` | Map of leaf key → per-leaf settings (below). |
+
+Per-leaf `overrides` fields:
+
+| Field | Effect |
+|-------|--------|
+| `min`, `max` | Axis bounds, used verbatim (no padding). Give one or both. Values outside land in under/overflow — this is how you hide `-99999` sentinels. |
+| `nbins` | Number of bins for this leaf. |
+| `logy` | `true` → `overlay.py` draws this leaf with a log y-axis. |
+| `logx` | `true` → **log-spaced bins** in the dump (so the leaf is binned logarithmically), and `overlay.py` draws it with a log x-axis. Needs a positive range; if the low edge is ≤ 0 it is clamped up (four decades below the max). |
+
+A leaf with an override entry but no `min`/`max` (e.g. only `logy`, only
+`nbins`, or `{}`) is still histogrammed, using its automatic data range.
+
+## Notes / limitations
+
+- Only **scalar** float/integer leaves are histogrammed. Strings, arrays
+  (`RVec` / `vector`) and other structures are skipped for now.
+- With `--limit`, the shared range is taken from each file's first `N`
+  entries; drop it for ranges that cover all entries.
