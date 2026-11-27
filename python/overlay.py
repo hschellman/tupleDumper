@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-26 at 18:40 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-27 at 18:12 UTC
 """
 overlay.py
 
@@ -15,12 +15,17 @@ axes (they already share binning) into a multi-page PDF
 
 one leaf per page, so the two samples can be compared directly.  Tuples with
 more than --grid-threshold histograms (default 100) are packed 4-per-page in a
-2x2 landscape grid instead.
+2x2 landscape grid instead.  Each plot also shows, just below the legend, the
+shape-based Kolmogorov-Smirnov probability ("KS-shape prob"): TH1::Kolmogorov-
+Test run on copies of the two histograms scaled to unit area, i.e. a SHAPE
+comparison independent of the samples' relative normalization.
 
-Because the two samples have different total statistics, --norm scales each
-histogram to unit area so the SHAPES can be compared.  The same JSON config
-used by tuple_dumper.py is read (optionally) so that leaves marked
-"logy": true / "logx": true are drawn with a log y- / x-axis.
+Because the two samples have different total statistics, --norm rescales the
+SECOND sample (label2) by integral1/integral2, i.e. to the first sample's
+integral, so the SHAPES can be compared while the y-axis keeps label1's real
+entry counts (label1 itself is left untouched).  The same JSON config used by
+tuple_dumper.py is read (optionally) so that leaves marked "logy": true /
+"logx": true are drawn with a log y- / x-axis.
 
 Usage:
     python overlay.py --indir out
@@ -118,16 +123,31 @@ def draw_pair(h1, h2, label1, label2, logy, norm, logx=False):
     both for a full-page canvas and for one pad of a 2x2 grid.
     """
     pad = ROOT.gPad
+    # Shape-based Kolmogorov-Smirnov probability: compare the two (shared-
+    # binning) histograms after scaling each to unit area, so the test is about
+    # SHAPE only. (ROOT's KS p-value is already normalization-independent; the
+    # explicit unit-area scaling makes the "shape" intent clear and is labelled
+    # as such on the plot.) Computed on throwaway copies detached from any
+    # directory, before the display clone/--norm scaling below.
+    ks = None
+    if h1.Integral() > 0 and h2.Integral() > 0:
+        k1 = h1.Clone(h1.GetName() + "_ksn1"); k1.SetDirectory(0)
+        k2 = h2.Clone(h2.GetName() + "_ksn2"); k2.SetDirectory(0)
+        k1.Scale(1.0 / k1.Integral())
+        k2.Scale(1.0 / k2.Integral())
+        ks = k1.KolmogorovTest(k2)
+
     h1 = h1.Clone(h1.GetName() + "_1")
     h2 = h2.Clone(h2.GetName() + "_2")
     n1, n2 = h1.GetEntries(), h2.GetEntries()
 
     if norm:
-        if h1.Integral() > 0:
-            h1.Scale(1.0 / h1.Integral())
-        if h2.Integral() > 0:
-            h2.Scale(1.0 / h2.Integral())
-        h1.GetYaxis().SetTitle("normalized")
+        # Leave label1 at its own (real) counts and scale label2 to the same
+        # integral. The two shapes still compare directly, but the y-axis
+        # stays in label1's actual entries rather than unit-area fractions.
+        i1, i2 = h1.Integral(), h2.Integral()
+        if i1 > 0 and i2 > 0:
+            h2.Scale(i1 / i2)
 
     style(h1, COLOR1)
     style(h2, COLOR2)
@@ -174,9 +194,19 @@ def draw_pair(h1, h2, label1, label2, logy, norm, logx=False):
     leg.AddEntry(h1, "{} ({:g})".format(label1, n1), "l")
     leg.AddEntry(h2, "{} ({:g})".format(label2, n2), "l")
     leg.Draw()
+
+    # Shape-based Kolmogorov-Smirnov probability, just below the legend.
+    ks_text = None
+    if ks is not None:
+        ks_text = ROOT.TLatex()
+        ks_text.SetNDC(True)
+        ks_text.SetTextSize(0.033)
+        ks_text.SetTextAlign(13)          # left / top, anchored under the key
+        ks_text.DrawLatex(0.68, 0.76, "KS-shape prob = {:.3g}".format(ks))
+
     pad.Update()
     # keep references alive until the page is printed
-    return (h1, h2, leg)
+    return (h1, h2, leg, ks_text)
 
 
 def main(argv=None):
@@ -185,18 +215,21 @@ def main(argv=None):
                     "per-tuple PDFs.")
     parser.add_argument("--indir", default=".",
                         help="directory with the *_<tuple>.root files")
-    parser.add_argument("--label1", default="es",
-                        help="prefix of the first sample's files (default: es)")
-    parser.add_argument("--label2", default="cc",
-                        help="prefix of the second sample's files (default: cc)")
+    parser.add_argument("--label1", default=None,
+                        help="prefix of the first sample's files "
+                             "(default: config 'label1', else 'es')")
+    parser.add_argument("--label2", default=None,
+                        help="prefix of the second sample's files "
+                             "(default: config 'label2', else 'cc')")
     parser.add_argument("-o", "--outdir",
                         help="directory for the PDFs (default: --indir)")
-    parser.add_argument("--config",
+    parser.add_argument("-c", "--config",
                         help="JSON config (only 'logy'/'logx' per leaf are "
                              "used here)")
     parser.add_argument("--norm", action="store_true",
-                        help="normalize each histogram to unit area (compare "
-                             "shapes despite different statistics)")
+                        help="scale label2 to label1's integral (compare "
+                             "shapes despite different statistics, while the "
+                             "y-axis keeps label1's real entry counts)")
     parser.add_argument("--grid-threshold", dest="grid_threshold", type=int,
                         default=100,
                         help="if a tuple has more than this many histograms, "
@@ -210,20 +243,24 @@ def main(argv=None):
     outdir = args.outdir or args.indir
     if not os.path.isdir(outdir):
         os.makedirs(outdir)
-    overrides = load_config(args.config)["overrides"]
+    cfg = load_config(args.config)
+    overrides = cfg["overrides"]
+    # Labels: a command-line flag wins, else the config, else the es/cc default.
+    label1 = args.label1 or cfg.get("label1") or "es"
+    label2 = args.label2 or cfg.get("label2") or "cc"
 
-    pattern = os.path.join(args.indir, "{}_*.root".format(args.label1))
+    pattern = os.path.join(args.indir, "{}_*.root".format(label1))
     files1 = sorted(glob.glob(pattern))
     if not files1:
         sys.exit("No files matching {}".format(pattern))
 
-    prefix1 = args.label1 + "_"
+    prefix1 = label1 + "_"
     n_pdf = 0
     for f1 in files1:
         token = os.path.basename(f1)[len(prefix1):-len(".root")]
-        f2 = os.path.join(args.indir, "{}_{}.root".format(args.label2, token))
+        f2 = os.path.join(args.indir, "{}_{}.root".format(label2, token))
         if not os.path.exists(f2):
-            print("  skip {} (no matching {} file)".format(token, args.label2))
+            print("  skip {} (no matching {} file)".format(token, label2))
             continue
 
         h1s, h2s = read_hists(f1), read_hists(f2)
@@ -257,7 +294,7 @@ def main(argv=None):
             slot += 1
             canvas.cd(slot if grid else 0)
             keep.append(draw_pair(h1s[name], h2s[name],
-                                  args.label1, args.label2, logy,
+                                  label1, label2, logy,
                                   args.norm, logx))
             if slot == per_page:
                 canvas.Print(pdf)        # finished page

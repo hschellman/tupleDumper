@@ -1,6 +1,20 @@
+// modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-27 at 18:12 UTC
 {
   "_comment": "DUNE ES/CC config for tuple_dumper.py (--config config/dune_escc.json). Keys are matched most-specific first: 'full/tree/path:leaf', then 'treename:leaf', then bare 'leaf' (applies to that leaf in every tree). 'overrides' fields: 'min' and/or 'max' (axis bounds; give one or both -- anything outside lands in under/overflow, which is how you hide -99999 sentinels), 'nbins', and 'logy' (true/false, read by overlay.py only). A bare 'min'/'max' is used verbatim with no padding; omit both to keep the automatic data range. 'ignore' is a list of leaves to skip entirely (same key forms).",
-  "_help_top_level": "'nbins' sets the default number of bins for all float leaves (overrides the -n flag); per-leaf 'nbins' still wins.",
+  "_help_top_level": "'outdir' sets the default output directory (overridden by -o/--outdir); 'nbins' sets the default number of bins for all float leaves (overrides -n; per-leaf 'nbins' still wins). 'input1'/'input2' are the two inputs (a .root file or a .txt list; $VARS and ~ are expanded) and 'label1'/'label2' their output-filename prefixes; scripts/runtest.sh reads all four from here.",
+
+  "input1": "$THENEWESFILE",
+  "label1": "es",
+  "input2": "$THENEWCCFILE",
+  "label2": "cc",
+
+  "outdir": "test/escc",
+
+  // Per-tree entry-level cuts: key is a tree path / short name / "*", value is
+  // an RDataFrame Filter expression. Failing entries are dropped for every leaf
+  // of that tree, in both the range scan and the fill. Example:
+  //   "selection": {"mcneutrinos": "nu_pdg==12 && e_nu>0"},
+  "selection": {},
 
   "nbins": 100,
 

@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-26 at 18:33 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-27 at 18:12 UTC
 """
 tuple_dumper.py
 
@@ -16,9 +16,12 @@ Key feature: for any (tree, leaf) that appears in BOTH input files the
 histogram binning (range + number of bins) is identical in the two output
 files, so the two can be overlaid directly.
 
-Only scalar leaves whose type is a floating point or integer type are
-histogrammed for now; strings, arrays (RVec/vector) and other structures
-are skipped.
+Scalar floating-point and integer leaves are histogrammed numerically.
+Scalar std::string leaves (generator_name, process, ...) are histogrammed as
+categorical: one labeled bin per distinct value, with the bin set shared
+across both inputs so the two overlay directly (the string values are read
+into memory, so cap huge trees with --limit). Arrays (RVec/vector) and other
+structures are still skipped.
 
 Implementation uses ROOT's RDataFrame so that, no matter how many leaves a
 tree has, each tree is read at most twice: once to find the shared min/max
@@ -36,12 +39,27 @@ If --input1/--input2 are omitted they fall back to $THENEWESFILE and
 $THENEWCCFILE.  --config points at a JSON file that overrides the automatic
 range/#bins for named leaves (e.g. to clip -99999 sentinel values once you
 have seen them in the PDFs) and can list leaves to ignore entirely; see
-config/dune_escc.json and config/minerva.json.
+config/dune_escc.json and config/minerva.json. Its optional "outdir" sets the
+default output directory; an explicit -o/--outdir takes precedence.
+
+The config may also carry a "selection" map of per-tree, entry-level cuts:
+
+    "selection": {"MasterAnaDev": "MasterAnaDev_vtx_module>0 && UpstreamInlineEnergy>=0"}
+
+keyed by tree path, tree short name, or "*" (all trees). The value is an
+RDataFrame Filter expression; any entry failing it is dropped for EVERY leaf of
+that tree, in both the range scan and the fill, so the ranges and histograms
+reflect the same selected subset.
 
 Other options:
-    --floor X     drop entries with any leaf <= X (sentinels) before binning
-    --autoscale   set each axis to mean +/- 5*stddev instead of the full range
-    --omit_sz     skip array-size counter leaves (names ending in _sz)
+    --floor X       drop entries with any leaf <= X (sentinels) before binning
+    --autoscale M   trim each axis toward mean +/- 5*stddev on side M:
+                    off | left | right | both  (default: left -- trims the low
+                    end only and keeps the real data max, so tails stay shown)
+    --omit_sz       skip array-size counter leaves (names ending in _sz)
+    --processors N  1 = single process (default; best for spinning disk),
+                    2 = run the two inputs in separate processes (true
+                    parallelism, no GIL); values >2 are capped to 2.
 
 Run inside the `cltest` conda environment (PyROOT / ROOT 6.40).
 """
@@ -53,12 +71,21 @@ import math
 import os
 import sys
 import time
+import multiprocessing as mp
 from array import array
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 
 import ROOT
 
 ROOT.gROOT.SetBatch(True)
 ROOT.gErrorIgnoreLevel = ROOT.kWarning
+# Do not auto-register new histograms in the current ROOT directory. We write
+# every histogram to its output file explicitly, so registration only invites
+# "Replacing existing TH1" name clashes (the same leaf name recurs across the
+# two inputs and their trees).
+ROOT.TH1.AddDirectory(False)
 
 
 # RDataFrame column type strings (GetColumnType) we are willing to histogram.
@@ -75,6 +102,9 @@ INT_TYPES = {
     "size_t",
 }
 NUMERIC_TYPES = FLOAT_TYPES | INT_TYPES
+# Scalar string leaves are histogrammed as categorical (one labeled bin per
+# distinct value); RVec<string>/vector<string> and other structures are not.
+STRING_TYPES = {"string", "std::string"}
 
 
 def input_stem(path):
@@ -110,6 +140,7 @@ def resolve_inputs(spec):
     all of its files are chained together (RDataFrame reads them as one, the
     modern equivalent of a TChain).  Any other spec is a single ROOT file.
     """
+    spec = os.path.expandvars(os.path.expanduser(spec))
     if spec.lower().endswith(".txt"):
         files = read_file_list(spec)
         stem = os.path.basename(spec)[:-len(".txt")]
@@ -197,6 +228,16 @@ def numeric_columns(df):
     return out
 
 
+def string_columns(df):
+    """
+    Return the names of scalar std::string columns of an RDataFrame -- the
+    categorical leaves (generator_name, process, ...) -- skipping numeric
+    leaves, string arrays (RVec<string>) and other structures.
+    """
+    return [str(col) for col in df.GetColumnNames()
+            if df.GetColumnType(str(col)) in STRING_TYPES]
+
+
 def make_binning(lo, hi, nbins, is_integer, override=None):
     """
     (nbins, xlow, xhigh) for a TH1 from a data range.
@@ -229,17 +270,25 @@ def make_binning(lo, hi, nbins, is_integer, override=None):
         return (nbins, lo, hi)
 
     # Fully automatic range.
+    #
+    # For integer leaves we use unit-wide bins and pad the axis by 1.5 (rather
+    # than the usual 0.5) on each side.  The extra unit of padding adds one
+    # guaranteed-empty bin beyond the filled range at each end, so the blank
+    # areas on either side of the data are visible instead of the first/last
+    # filled bin sitting flush against the axis edge.
     if lo == hi:
         if is_integer:
-            return (1, lo - 0.5, lo + 0.5)
+            return (3, lo - 1.5, lo + 1.5)
         pad = abs(lo) * 0.01 if lo != 0 else 0.5
         return (nbins, lo - pad, hi + pad)
     if is_integer:
         lo_i = int(ROOT.TMath.Floor(lo))
         hi_i = int(ROOT.TMath.Ceil(hi))
         span = hi_i - lo_i + 1
-        bins = span if span <= nbins else nbins
-        return (bins, lo_i - 0.5, hi_i + 0.5)
+        if span <= nbins:
+            # Unit-wide bins: add one empty bin on each side (pad by 1.5).
+            return (span + 2, lo_i - 1.5, hi_i + 1.5)
+        return (nbins, lo_i - 0.5, hi_i + 0.5)
     pad = (hi - lo) * 0.02
     return (nbins, lo - pad, hi + pad)
 
@@ -310,15 +359,16 @@ def parse_jsonc(path):
 
 def load_config(path):
     """Load the JSON(C) config, or return an empty config."""
+    empty = {"nbins": None, "overrides": {}, "ignore": [], "floor": None,
+             "outdir": None, "input1": None, "input2": None,
+             "label1": None, "label2": None, "selection": {}}
     if not path:
-        return {"nbins": None, "overrides": {}, "ignore": [], "floor": None}
+        return empty
     if not os.path.isfile(path):
         sys.exit("ERROR: config file not found: {}".format(path))
     cfg = parse_jsonc(path)
-    cfg.setdefault("overrides", {})
-    cfg.setdefault("nbins", None)
-    cfg.setdefault("ignore", [])
-    cfg.setdefault("floor", None)
+    for key, default in empty.items():
+        cfg.setdefault(key, default)
     return cfg
 
 
@@ -372,6 +422,21 @@ def resolve_override(overrides, tree_path, short_name, col):
     return {}
 
 
+def resolve_selection(selection, tree_path, short_name):
+    """
+    Pick the entry-level selection (an RDataFrame Filter expression) for one
+    tree. Keys are tried most-specific first:
+        "<full/tree/path>"  ->  "<treename>"  ->  "*" (all trees)
+    Any entry failing the expression is dropped for every leaf of that tree,
+    in both the range scan and the fill. Returns the expression or None.
+    """
+    for key in (tree_path, short_name, "*"):
+        expr = selection.get(key)
+        if expr:
+            return expr
+    return None
+
+
 def timestamped_path(path):
     """
     Insert a sortable UTC timestamp before the extension, so successive runs
@@ -386,7 +451,7 @@ def timestamped_path(path):
 
 
 def write_found_config(path, found, ignore, default_nbins, created=None,
-                       floor=None):
+                       floor=None, selection=None):
     """
     Write a config-format JSON of the binning actually used, so it can be
     reused verbatim (--config) on another file to get identical axes.
@@ -395,12 +460,13 @@ def write_found_config(path, found, ignore, default_nbins, created=None,
     doc = {
         "_comment": "Auto-generated by tuple_dumper.py: the binning actually "
                     "used for this run. Pass it back with --config to apply "
-                    "these exact ranges (and the same ignore/floor) to another "
-                    "file. Edit freely; keys are 'tree/path:leaf'.",
+                    "these exact ranges (and the same ignore/floor/selection) "
+                    "to another file. Edit freely; keys are 'tree/path:leaf'.",
         "created": created,
         "nbins": default_nbins,
         "floor": floor,
         "ignore": sorted(ignore),
+        "selection": selection or {},
         "overrides": {k: found[k] for k in sorted(found)},
     }
     parent = os.path.dirname(path)
@@ -430,7 +496,10 @@ def open_file(path):
 
 
 def build_dataframe(tree_path, files, limit):
-    """RDataFrame over one tree chained across all `files` (a list)."""
+    """
+    RDataFrame over one tree chained across all `files` (a list).  A --limit
+    is applied with Range, which stops reading after the first `limit` entries.
+    """
     vec = ROOT.std.vector("string")()
     for f in files:
         vec.push_back(f)
@@ -440,28 +509,181 @@ def build_dataframe(tree_path, files, limit):
     return df
 
 
+def scan_input(info, limit, ignore, floor, omit_sz, autoscale, selection):
+    """
+    Pass 1 for ONE input: scan every tree and return (num, strc) where
+        num[tree_path][col]  = (lo, hi, is_integer, stat_or_None)
+        strc[tree_path][col] = Counter of the string leaf's values
+    `stat` is (n, mean, stddev) when --autoscale is on, else None.  No shared
+    state is touched, so this is safe to run concurrently for the two inputs.
+    """
+    num, strc = {}, {}
+    for tree_path, short in info["trees"]:
+        df = build_dataframe(tree_path, info["files"], limit)
+        sel = resolve_selection(selection, tree_path, short)
+        if sel:
+            df = df.Filter(sel)       # entry-level cut: drops whole entries
+        cols = numeric_columns(df)
+        # Drop leaves named in the config's "ignore" list, and (with --omit_sz)
+        # any array-size counter leaf ending in "_sz".
+        kept = [c for c in cols
+                if not is_ignored(ignore, tree_path, short, c[0])
+                and not (omit_sz and c[0].endswith("_sz"))]
+        # String (categorical) leaves: honor "ignore", but the numeric-only
+        # --floor cut and --omit_sz rule do not apply to them.
+        scols = [c for c in string_columns(df)
+                 if not is_ignored(ignore, tree_path, short, c)]
+        n_skip = len(cols) - len(kept)
+        if not kept and not scols:
+            continue
+        booked = []
+        for col, _tname, is_int in kept:
+            node = floored(df, col, floor)
+            if autoscale:
+                booked.append((col, is_int, node.Min(col), node.Max(col),
+                               node.Count(), node.Mean(col), node.StdDev(col)))
+            else:
+                booked.append((col, is_int, node.Min(col), node.Max(col),
+                               None, None, None))
+        # Count each string leaf's values in the SAME event loop (Take is lazy;
+        # it triggers together with the numeric actions when first accessed).
+        booked_str = [(col, df.Take["std::string"](col)) for col in scols]
+        nt = num.setdefault(tree_path, {})
+        for col, is_int, rmin, rmax, cnt, cmean, cstd in booked:
+            lo, hi = rmin.GetValue(), rmax.GetValue()
+            # After the floor cut a leaf may have no surviving entries;
+            # RDataFrame then yields lo > hi -- skip it (no histogram).
+            if not (lo <= hi):
+                continue
+            stat = ((int(cnt.GetValue()), cmean.GetValue(), cstd.GetValue())
+                    if autoscale else None)
+            nt[col] = (lo, hi, is_int, stat)
+        if booked_str:
+            st = strc.setdefault(tree_path, {})
+            for col, take in booked_str:
+                st[col] = Counter(str(v) for v in take.GetValue())
+        print("  ranged {}::{} ({} cols{}{})".format(
+            info["label"], tree_path, len(kept),
+            ", {} string".format(len(scols)) if scols else "",
+            ", {} ignored".format(n_skip) if n_skip else ""))
+    return num, strc
+
+
+def fill_input(info, binning, limit, floor, outdir, selection):
+    """
+    Pass 2 for ONE input: write one output ROOT file per tree, filling the
+    numeric histograms from a fresh event loop and the string (categorical)
+    histograms straight from the pass-1 counts.  Writes only its own files, so
+    this is safe to run concurrently for the two inputs.  Returns the number of
+    output files written.
+    """
+    n_out = 0
+    for tree_path, short in info["trees"]:
+        b_t = binning.get(tree_path, {})
+        if not b_t:
+            continue
+        df = build_dataframe(tree_path, info["files"], limit)
+        sel = resolve_selection(selection, tree_path, short)
+        if sel:
+            df = df.Filter(sel)       # same entry-level cut as the range scan
+        # The two inputs may not have the same leaves (e.g. MC-only truth/weight
+        # branches): only fill columns present in THIS tree.
+        have = {str(c) for c in df.GetColumnNames()}
+        hists = []
+        str_hists = []
+        file_str_counts = info.get("str_counts", {}).get(tree_path, {})
+        for col, spec in b_t.items():
+            if col not in have:
+                continue
+            if spec[0] == "str":
+                # Categorical leaf: fill a labeled TH1D straight from the counts
+                # gathered in pass 1 (no second read). The shared label list
+                # keeps the two inputs' bins aligned.
+                _kind, labs = spec
+                counts = file_str_counts.get(col, {})
+                h = ROOT.TH1D("h_" + col, "{};{};entries".format(col, col),
+                              len(labs), 0.0, float(len(labs)))
+                xa = h.GetXaxis()
+                for i, lab in enumerate(labs, start=1):
+                    xa.SetBinLabel(i, lab if lab != "" else "(empty)")
+                    h.SetBinContent(i, counts.get(lab, 0))
+                h.SetEntries(sum(counts.values()))
+                if len(labs) > 6:
+                    xa.LabelsOption("v")   # vertical labels when crowded
+                str_hists.append((col, h))
+                continue
+            title = "h_" + col, "{};{};entries".format(col, col)
+            if spec[0] == "log":
+                _kind, nb, edges = spec
+                model = ROOT.RDF.TH1DModel(title[0], title[1], nb, edges)
+            else:
+                _kind, nb, xlo, xhi = spec
+                model = ROOT.RDF.TH1DModel(title[0], title[1], nb, xlo, xhi)
+            node = floored(df, col, floor)
+            hists.append((col, node.Histo1D(model, col)))
+
+        out_name = "{}_{}.root".format(info["label"], info["tokens"][tree_path])
+        out_path = os.path.join(outdir, out_name)
+        fout = ROOT.TFile(out_path, "RECREATE")
+        for col, hptr in hists:              # GetValue() triggers the loop
+            fout.WriteTObject(hptr.GetValue(), "h_" + col)
+        for col, h in str_hists:
+            fout.WriteTObject(h, "h_" + col)
+        fout.Close()
+        n_out += 1
+        print("  wrote {}  ({} histograms)".format(
+            out_path, len(hists) + len(str_hists)))
+    return n_out
+
+
+def run_per_input(func, items, mode, nworkers):
+    """
+    Apply `func` to each input, returning the results in input order.
+      mode "proc"   -> each input in its OWN process (real parallelism, no GIL;
+                       uses the 'spawn' start method so ROOT is clean per child)
+      mode "serial" -> one at a time
+    `func` must be picklable for "proc" (a module-level function or a
+    functools.partial of one -- not a local closure).
+    """
+    if len(items) > 1 and mode == "proc":
+        ctx = mp.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=nworkers, mp_context=ctx) as ex:
+            return list(ex.map(func, items))
+    return [func(it) for it in items]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Histogram every scalar numeric leaf of every tree in two "
                     "ROOT files, with shared binning so the two can overlay.")
     parser.add_argument("--input1", help="first input: a .root file, or a "
                         ".txt file listing one .root file per line (chained). "
-                        "(default: $THENEWESFILE)")
+                        "$VARS and ~ are expanded. (default: config 'input1', "
+                        "else $THENEWESFILE)")
     parser.add_argument("--input2", help="second input: a .root file, or a "
                         ".txt file listing one .root file per line (chained). "
-                        "(default: $THENEWCCFILE)")
+                        "$VARS and ~ are expanded. (default: config 'input2', "
+                        "else $THENEWCCFILE)")
     parser.add_argument("--label1", help="output filename prefix for input1 "
-                        "(default: a shortened form of its filename)")
+                        "(default: config 'label1', else a shortened form of "
+                        "its filename)")
     parser.add_argument("--label2", help="output filename prefix for input2 "
-                        "(default: a shortened form of its filename)")
-    parser.add_argument("--limit", type=int, default=0,
-                        help="max entries read per tuple (0 = all). Using a "
-                             "limit disables multithreading.")
-    parser.add_argument("-o", "--outdir", default=os.getcwd(),
-                        help="output directory (default: current dir / $PWD)")
+                        "(default: config 'label2', else a shortened form of "
+                        "its filename)")
+    parser.add_argument("-l", "--limit", type=int, default=0,
+                        help="max entries read per tuple (0 = all).")
+    parser.add_argument("-p", "--processors", type=int, default=1,
+                        help="process-level parallelism (default 1 = single, "
+                             "safe for spinning disk). 2 = process input1 and "
+                             "input2 in two separate processes (true "
+                             "parallelism, no GIL). Values >2 are treated as 2 "
+                             "(there are only two inputs).")
+    parser.add_argument("-o", "--outdir",
+                        help="output directory (overrides the 'outdir' in "
+                             "--config; default: current dir / $PWD)")
     parser.add_argument("-n", "--nbins", type=int, default=100,
                         help="bins for floating-point leaves (default: 100)")
-    parser.add_argument("--config", help="JSON file of per-leaf range/bin "
+    parser.add_argument("-c", "--config", help="JSON file of per-leaf range/bin "
                         "overrides and an 'ignore' list (see "
                         "config/dune_escc.json, config/minerva.json)")
     parser.add_argument("--save-ranges", dest="save_ranges", default=None,
@@ -474,19 +696,27 @@ def main(argv=None):
                         help="require every leaf value be strictly > FLOOR "
                              "before ranging/filling, dropping sentinels like "
                              "-9999 entirely (overrides a 'floor' in --config)")
-    parser.add_argument("--autoscale", action="store_true",
-                        help="set each leaf's axis to mean +/- 5*stddev "
-                             "(clamped to the data range) instead of the full "
-                             "range; leaves with an explicit min/max in "
-                             "--config are left as configured")
+    parser.add_argument("--autoscale", choices=["off", "left", "right", "both"],
+                        default="left",
+                        help="trim each leaf's axis toward mean +/- 5*stddev "
+                             "instead of the full data range, on the chosen "
+                             "side(s): 'left' trims the low end only (keeps the "
+                             "real data maximum -- the default, so long tails "
+                             "stay visible), 'right' trims the high end only, "
+                             "'both' trims both, 'off' uses the full "
+                             "[min, max] range. Leaves with an explicit "
+                             "min/max in --config are always left as configured.")
     parser.add_argument("--omit_sz", action="store_true",
                         help="skip leaves whose name ends in '_sz' (array-size "
                              "counters)")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
+    outdir = (args.outdir if args.outdir is not None
+              else config["outdir"] or os.getcwd())
     overrides = config["overrides"]
     ignore = set(config["ignore"])
+    selection = config["selection"] or {}
     default_nbins = config["nbins"] if config["nbins"] else args.nbins
     floor = args.floor if args.floor is not None else config["floor"]
     if args.config:
@@ -495,27 +725,47 @@ def main(argv=None):
     if floor is not None:
         print("Floor cut: keeping only entries with each leaf > {}".format(
             floor))
-    if args.autoscale:
-        print("Autoscale: axes set to mean +/- 5*stddev (clamped to data).")
-
-    file1 = args.input1 or os.environ.get("THENEWESFILE")
-    file2 = args.input2 or os.environ.get("THENEWCCFILE")
-    if not file1 or not file2:
-        sys.exit("ERROR: need two inputs. Pass --input1=... --input2=... or "
-                 "set THENEWESFILE and THENEWCCFILE.")
-    specs = [file1, file2]
-    labels = [args.label1, args.label2]
-
-    # --limit uses RDataFrame::Range, which is incompatible with implicit MT.
-    if args.limit and args.limit > 0:
-        print("Entry limit {} per tuple (single-threaded).".format(args.limit))
+    for key in sorted(selection):
+        print("Selection [{}]: keep entries with  {}".format(
+            key, selection[key]))
+    need_stats = args.autoscale != "off"
+    if need_stats:
+        sides = {"left": "low end", "right": "high end",
+                 "both": "both ends"}[args.autoscale]
+        print("Autoscale: {} -- trim the {} toward mean +/- 5*stddev.".format(
+            args.autoscale, sides))
     else:
-        ROOT.EnableImplicitMT()
-        print("Multithreading enabled ({} threads).".format(
-            ROOT.GetThreadPoolSize()))
+        print("Autoscale: off -- full [min, max] data range.")
 
-    if not os.path.isdir(args.outdir):
-        os.makedirs(args.outdir)
+    # Input files and labels: a command-line flag wins, else the --config
+    # ("input1"/"input2"/"label1"/"label2"), else the legacy env vars.
+    file1 = args.input1 or config["input1"] or os.environ.get("THENEWESFILE")
+    file2 = args.input2 or config["input2"] or os.environ.get("THENEWCCFILE")
+    if not file1 or not file2:
+        sys.exit("ERROR: need two inputs. Give 'input1'/'input2' in the "
+                 "--config file, pass --input1=... --input2=..., or set "
+                 "THENEWESFILE and THENEWCCFILE.")
+    specs = [file1, file2]
+    labels = [args.label1 or config["label1"],
+              args.label2 or config["label2"]]
+
+    # Parallelism policy (default: single process -- safe for spinning disk).
+    # --processors splits the work across the two inputs, so it is capped to 2.
+    if args.processors > 2:
+        print("NOTE: --processors {} capped to 2 (there are two inputs)."
+              .format(args.processors))
+    nproc = max(1, min(2, args.processors))
+    if nproc > 1:
+        mode, nworkers = "proc", nproc
+        print("Processors: 2 -- input1 and input2 in separate processes.")
+    else:
+        mode, nworkers = "serial", 1
+        print("Single process (safe for spinning disk).")
+    if args.limit and args.limit > 0:
+        print("Entry limit {} per tuple.".format(args.limit))
+
+    if not os.path.isdir(outdir):
+        os.makedirs(outdir)
 
     # Discover trees in each file.  per_file: list of dicts, in file order:
     #   {"stem", "path", "trees": [(tree_path, short_name), ...]}
@@ -536,54 +786,36 @@ def main(argv=None):
 
     # ---- Pass 1: shared binning from combined min/max across both files ----
     print("\nPass 1/2: scanning ranges ...")
+    # Scan each input (optionally the two in parallel processes), then MERGE the
+    # partials deterministically so the output never depends on worker ordering.
+    scan_fn = partial(scan_input, limit=args.limit, ignore=ignore, floor=floor,
+                      omit_sz=args.omit_sz, autoscale=need_stats,
+                      selection=selection)
+    scanned = run_per_input(scan_fn, per_file, mode, nworkers)
+
     # ranges[tree_path][col] = [lo, hi]; integer[tree_path][col] = bool
     # stats[tree_path][col] = [(n, mean, stddev), ...] per file (--autoscale)
-    ranges, integer, stats = {}, {}, {}
-    for info in per_file:
-        for tree_path, short in info["trees"]:
-            df = build_dataframe(tree_path, info["files"], args.limit)
-            cols = numeric_columns(df)
-            # Drop leaves named in the config's "ignore" list, and (with
-            # --omit_sz) any array-size counter leaf ending in "_sz".
-            kept = [c for c in cols
-                    if not is_ignored(ignore, tree_path, short, c[0])
-                    and not (args.omit_sz and c[0].endswith("_sz"))]
-            n_skip = len(cols) - len(kept)
-            if not kept:
-                continue
-            booked = []
-            for col, _tname, is_int in kept:
-                node = floored(df, col, floor)
-                if args.autoscale:
-                    booked.append((col, is_int, node.Min(col), node.Max(col),
-                                   node.Count(), node.Mean(col),
-                                   node.StdDev(col)))
-                else:
-                    booked.append((col, is_int, node.Min(col), node.Max(col),
-                                   None, None, None))
-            # Access forces a single event loop that fills every action.
+    # str_labels[tree_path][col] = set of label values, unioned across files.
+    ranges, integer, stats, str_labels = {}, {}, {}, {}
+    for info, (num, strc) in zip(per_file, scanned):
+        info["str_counts"] = strc
+        for tree_path, cols in num.items():
             r_t = ranges.setdefault(tree_path, {})
             i_t = integer.setdefault(tree_path, {})
             s_t = stats.setdefault(tree_path, {})
-            for col, is_int, rmin, rmax, cnt, cmean, cstd in booked:
-                lo, hi = rmin.GetValue(), rmax.GetValue()
-                # After the floor cut a leaf may have no surviving entries;
-                # RDataFrame then yields lo > hi -- skip it (no histogram).
-                if not (lo <= hi):
-                    continue
+            for col, (lo, hi, is_int, stat) in cols.items():
                 if col in r_t:
                     r_t[col][0] = min(r_t[col][0], lo)
                     r_t[col][1] = max(r_t[col][1], hi)
                 else:
                     r_t[col] = [lo, hi]
                 i_t[col] = i_t.get(col, False) or is_int
-                if args.autoscale:
-                    s_t.setdefault(col, []).append(
-                        (int(cnt.GetValue()), cmean.GetValue(),
-                         cstd.GetValue()))
-            print("  ranged {}::{} ({} cols{})".format(
-                info["label"], tree_path, len(kept),
-                ", {} ignored".format(n_skip) if n_skip else ""))
+                if stat is not None:
+                    s_t.setdefault(col, []).append(stat)
+        for tree_path, cols in strc.items():
+            lab_t = str_labels.setdefault(tree_path, {})
+            for col, counter in cols.items():
+                lab_t.setdefault(col, set()).update(counter.keys())
 
     # Map tree_path -> short tree name, for resolving config overrides.
     short_of = {tp: short for info in per_file
@@ -599,17 +831,22 @@ def main(argv=None):
         short = short_of.get(tree_path, tree_path)
         for col, (lo, hi) in cols.items():
             ov = resolve_override(overrides, tree_path, short, col)
-            # --autoscale: narrow the data range to mean +/- 5 stddev (over
-            # both files), clamped to [lo, hi]. Skipped when the config fixes
-            # this leaf's min/max.
-            if (args.autoscale and "min" not in ov and "max" not in ov):
+            # --autoscale: trim the data range toward mean +/- 5 stddev (pooled
+            # over both files) on the chosen side(s). 'left' moves the low edge
+            # up but keeps the real data max (so long tails stay visible),
+            # 'right' moves the high edge down, 'both' does both. Skipped when
+            # the config fixes this leaf's min/max.
+            if (need_stats and "min" not in ov and "max" not in ov):
                 st = combine_stats(stats.get(tree_path, {}).get(col, []))
                 if st and st[2] > 0:
                     _n, mean, std = st
-                    a_lo = max(lo, mean - 5.0 * std)
-                    a_hi = min(hi, mean + 5.0 * std)
-                    if a_hi > a_lo:
-                        lo, hi = a_lo, a_hi
+                    new_lo, new_hi = lo, hi
+                    if args.autoscale in ("left", "both"):
+                        new_lo = max(lo, mean - 5.0 * std)
+                    if args.autoscale in ("right", "both"):
+                        new_hi = min(hi, mean + 5.0 * std)
+                    if new_hi > new_lo:
+                        lo, hi = new_lo, new_hi
             nb, xlo, xhi = make_binning(lo, hi, default_nbins,
                                         integer[tree_path][col], ov)
             entry = {"nbins": nb}
@@ -635,53 +872,39 @@ def main(argv=None):
             if ov:
                 print("  override {}:{} -> {}".format(short, col, b_t[col]))
 
+    # String leaves: the shared x-axis is the sorted union of label values seen
+    # in either input, so the two output histograms have identical labeled bins.
+    for tree_path, cols in str_labels.items():
+        b_t = binning.setdefault(tree_path, {})
+        short = short_of.get(tree_path, tree_path)
+        for col, labels in cols.items():
+            if not labels:
+                continue
+            labs = sorted(labels)
+            b_t[col] = ("str", labs)
+            ov = resolve_override(overrides, tree_path, short, col)
+            entry = {"nbins": len(labs), "labels": labs}
+            if ov.get("logy"):
+                entry["logy"] = True
+            found["{}:{}".format(tree_path, col)] = entry
+
     # Save the binning actually used, as a reusable config.
     save_path = args.save_ranges
     if save_path is None:
-        save_path = os.path.join(args.outdir, "binning_found.json")
+        save_path = os.path.join(outdir, "binning_found.json")
     if str(save_path).lower() != "none":
         save_path, created = timestamped_path(save_path)
         write_found_config(save_path, found, ignore, default_nbins, created,
-                           floor)
+                           floor, selection)
         print("\nSaved binning of {} leaves -> {}".format(
             len(found), save_path))
 
     # ---- Pass 2: fill and write one output file per (input file, tree) -----
     print("\nPass 2/2: filling histograms -> {} ...".format(
-        os.path.abspath(args.outdir)))
-    n_out = 0
-    for info in per_file:
-        for tree_path, short in info["trees"]:
-            b_t = binning.get(tree_path, {})
-            if not b_t:
-                continue
-            df = build_dataframe(tree_path, info["files"], args.limit)
-            # The two inputs may not have the same leaves (e.g. MC-only
-            # truth/weight branches): only fill columns present in THIS tree.
-            have = {str(c) for c in df.GetColumnNames()}
-            hists = []
-            for col, spec in b_t.items():
-                if col not in have:
-                    continue
-                title = "h_" + col, "{};{};entries".format(col, col)
-                if spec[0] == "log":
-                    _kind, nb, edges = spec
-                    model = ROOT.RDF.TH1DModel(title[0], title[1], nb, edges)
-                else:
-                    _kind, nb, xlo, xhi = spec
-                    model = ROOT.RDF.TH1DModel(title[0], title[1], nb, xlo, xhi)
-                node = floored(df, col, floor)
-                hists.append((col, node.Histo1D(model, col)))
-
-            out_name = "{}_{}.root".format(
-                info["label"], info["tokens"][tree_path])
-            out_path = os.path.join(args.outdir, out_name)
-            fout = ROOT.TFile(out_path, "RECREATE")
-            for col, hptr in hists:          # GetValue() triggers the loop
-                hptr.GetValue().Write("h_" + col)
-            fout.Close()
-            n_out += 1
-            print("  wrote {}  ({} histograms)".format(out_path, len(hists)))
+        os.path.abspath(outdir)))
+    fill_fn = partial(fill_input, binning=binning, limit=args.limit,
+                      floor=floor, outdir=outdir, selection=selection)
+    n_out = sum(run_per_input(fill_fn, per_file, mode, nworkers))
 
     print("\nDone: {} output file(s) written.".format(n_out))
 

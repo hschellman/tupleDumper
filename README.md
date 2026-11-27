@@ -23,7 +23,7 @@ overlay.
 | `setup.sh` | Activates the `cltest` conda env and exports `THENEWESFILE` / `THENEWCCFILE`. **Edit the dir paths first.** `source` it **once per session**. |
 | `python/tuple_dumper.py` | Reads the two inputs, writes one `<label>_<tree>.root` per input per tree, each holding one histogram per scalar numeric leaf. |
 | `python/overlay.py` | Pairs the `es_*`/`cc_*` outputs and writes one `<tree>_overlay.pdf` per tree, the two samples overlaid. |
-| `config/dune_escc.json`, `config/minerva.json` | Per-leaf range/bin overrides + `ignore` lists for the two samples (e.g. to clip `-99999` sentinels). |
+| `config/dune_escc.json`, `config/dune_ccbkg.json`, `config/minerva.json` | Per-leaf range/bin overrides + `ignore` lists for the samples (e.g. to clip `-99999` sentinels); DUNE configs also set a default output directory. |
 | `scripts/run_escc_test.sh` | Dumps **and** draws the DUNE ES vs CC files into a fresh timestamped run dir `test/escc/<UTC>/{root,pdf,config}`. |
 | `scripts/run_minerva_tests.sh` | Same for the MINERvA list files → `test/minerva/<UTC>/{root,pdf,config}`. |
 | `scripts/draw_escc.sh`, `scripts/draw_minerva.sh` | **Re-draw only**: rebuild the overlay PDFs from an already-dumped run dir, without repeating the (slow) dump. Default to the newest run; `draw_escc.sh <run>` picks one. |
@@ -114,7 +114,7 @@ python python/overlay.py --indir out --label1=es --label2=cc --norm \
 | `--input1`, `--input2` | The two inputs. Each is either a `.root` file or a `.txt` file listing one `.root` file per line (chained). Default to `$THENEWESFILE` / `$THENEWCCFILE`. |
 | `--label1`, `--label2` | Output filename prefixes (default: a shortened form of each filename). Use short tags like `es` / `cc`. |
 | `--limit N` | Read at most `N` entries per tuple (0 = all). A limit disables multithreading. Handy for quick looks at the huge TP trees. |
-| `-o`, `--outdir` | Output directory (default: `$PWD`). |
+| `-o`, `--outdir` | Output directory (overrides the config's `outdir`; otherwise uses that value or `$PWD`). |
 | `-n`, `--nbins` | Bins for floating-point leaves (default: 100). |
 | `--config FILE` | JSON per-leaf range/bin overrides + `ignore`/`floor` (see `config/dune_escc.json`, `config/minerva.json`). |
 | `--save-ranges FILE` | Where to write the binning actually used (default: `<outdir>/binning_found.json`). A UTC timestamp is inserted before `.json`. `none` disables it. |
@@ -149,13 +149,21 @@ or a third one — to apply those ranges verbatim.
 
 ## Config file format
 
-Two ready-made configs ship in `config/`: **`dune_escc.json`** and
+Configs ship in `config/`: **`dune_escc.json`**, **`dune_ccbkg.json`**, and
 **`minerva.json`**. A run's emitted `binning_found.json` is the same format.
 
 Configs may contain `//` and `/* */` **comments** (and trailing commas), so you
 can comment leaves in/out. This uses [`commentjson`](https://pypi.org/project/commentjson/)
 if it is installed (`conda install -c conda-forge commentjson` or `pip install
 commentjson`); without it, a built-in fallback strips the comments.
+
+The optional top-level `outdir` sets the default directory for tuple ROOT
+files and the generated `binning_found_<UTC>.json`. For example,
+`config/dune_escc.json` uses `"outdir": "test/escc"` and
+`config/dune_ccbkg.json` uses `"outdir": "test/ccbkg"`. Relative paths are
+resolved from the current working directory. An explicit `-o/--outdir` always
+takes precedence over the config value; if neither is supplied, output goes
+to the current directory.
 
 Keys are matched **most-specific first**:
 
@@ -169,6 +177,7 @@ Top-level keys:
 
 | Key | Effect |
 |-----|--------|
+| `outdir` | Default output directory for ROOT files and the saved binning config. Relative paths are from the current working directory; `-o/--outdir` overrides it. |
 | `nbins` | Default bin count for all float leaves (overrides `-n`); a per-leaf `nbins` still wins. |
 | `floor` | Global floor cut (same as `--floor`): drop entries with any leaf `<= floor` before ranging/filling. `--floor` on the command line overrides this. |
 | `ignore` | List of leaf keys (any of the three forms above) to skip entirely — not ranged, not histogrammed. |

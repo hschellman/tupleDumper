@@ -1,6 +1,18 @@
+// modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-27 at 18:12 UTC
 {
   "_comment": "MINERvA MC/Data config for tuple_dumper.py (--config config/minerva.json). Keys are matched most-specific first: 'full/tree/path:leaf', then 'treename:leaf', then bare 'leaf' (applies to that leaf in every tree). 'overrides' fields: 'min' and/or 'max' (axis bounds; outside -> under/overflow, which hides sentinel values), 'nbins', and 'logy' (read by overlay.py only). 'ignore' is a list of leaves to skip entirely (same key forms). Edit these to taste after looking at the first set of PDFs.",
-  "_help_top_level": "'nbins' sets the default number of bins for all float leaves (overrides the -n flag); per-leaf 'nbins' still wins.",
+  "_help_top_level": "'nbins' sets the default number of bins for all float leaves (overrides the -n flag); per-leaf 'nbins' still wins. 'input1'/'input2' are the two inputs (a .root file or a .txt list; $VARS and ~ are expanded) and 'label1'/'label2' their output-filename prefixes; scripts/runtest.sh reads all four from here. 'selection' maps a tree (full path, short name, or '*') to an entry-level RDataFrame Filter expression; failing entries are dropped for every leaf of that tree, in both the range scan and the fill.",
+
+  "input1": "test/minervame5A_MC.txt",
+  "label1": "mc",
+  "input2": "test/minervame5A_Data.txt",
+  "label2": "data",
+
+  "outdir": "test/minerva",
+
+  "selection": {
+    "MasterAnaDev": "MasterAnaDev_vtx_module>0 && UpstreamInlineEnergy>=0"
+  },
 
   "nbins": 100,
   
