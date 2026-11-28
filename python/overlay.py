@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 03:28 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 23:05 UTC
 """
 overlay.py
 
@@ -9,11 +9,17 @@ For every pair of output files
     <label1>_<tuple>.root   and   <label2>_<tuple>.root
 
 in the input directory, draw each histogram that both contain on the same
-axes (they already share binning) into a multi-page PDF
+axes (they already share binning) into multi-page PDFs, one leaf per page, so
+the two samples can be compared directly.  Two PDFs are written per tuple, so
+the filename alone says which is which:
 
-    <tuple>_overlay.pdf
+    <tuple>_overlay.pdf       only the pairs the KS test can run on (both
+                              samples non-empty), to keep long reports readable
+    <tuple>_overlay_all.pdf   every shared pair, including the ones where one
+                              sample is empty (so no KS-shape prob)
 
-one leaf per page, so the two samples can be compared directly.  Tuples with
+The histograms themselves always stay in the input .root files; this only
+decides which PDF they appear in.  Tuples with
 more than --grid-threshold histograms (default 100) are packed 4-per-page in a
 2x2 landscape grid instead.  Each plot also shows, just below the legend, the
 shape-based Kolmogorov-Smirnov probability ("KS-shape prob"): TH1::Kolmogorov-
@@ -117,6 +123,16 @@ def autoscale_logy(h1, h2):
     return spike_needs_logy(h1) or spike_needs_logy(h2)
 
 
+def pair_has_ks(h1, h2):
+    """
+    True if a Kolmogorov-Smirnov test can be run on this pair, i.e. BOTH
+    histograms have a positive integral.  When --keepEmpty is not set, pairs
+    that fail this test (typically only one of the two samples has any entries)
+    are skipped rather than plotted, to keep long reports readable.
+    """
+    return h1.Integral() > 0 and h2.Integral() > 0
+
+
 def draw_pair(h1, h2, label1, label2, logy, norm, logx=False):
     """
     Draw two histograms overlaid on the CURRENT pad (ROOT.gPad), so this works
@@ -130,7 +146,7 @@ def draw_pair(h1, h2, label1, label2, logy, norm, logx=False):
     # as such on the plot.) Computed on throwaway copies detached from any
     # directory, before the display clone/--norm scaling below.
     ks = None
-    if h1.Integral() > 0 and h2.Integral() > 0:
+    if pair_has_ks(h1, h2):
         k1 = h1.Clone(h1.GetName() + "_ksn1"); k1.SetDirectory(0)
         k2 = h2.Clone(h2.GetName() + "_ksn2"); k2.SetDirectory(0)
         k1.Scale(1.0 / k1.Integral())
@@ -209,6 +225,62 @@ def draw_pair(h1, h2, label1, label2, logy, norm, logx=False):
     return (h1, h2, leg, ks_text)
 
 
+def render_pdf(names, pdf, token, h1s, h2s, overrides, label1, label2, args):
+    """
+    Draw the shared histograms `names` into the multipage PDF `pdf`, one leaf
+    per page (or 4-per-page in a 2x2 landscape grid when there are more than
+    --grid-threshold of them).  Prints a one-line summary and returns the
+    number of pages written; returns 0 (and writes nothing) if `names` is
+    empty.
+    """
+    if not names:
+        return 0
+
+    # Many histograms -> pack 4 per landscape page (2x2); otherwise one per
+    # page.
+    grid = len(names) > args.grid_threshold
+    cname = "c_" + os.path.splitext(os.path.basename(pdf))[0]
+    if grid:
+        canvas = ROOT.TCanvas(cname, token, 1200, 850)   # landscape
+        per_page = 4
+        canvas.Divide(2, 2)
+    else:
+        canvas = ROOT.TCanvas(cname, token, 900, 650)
+        per_page = 1
+
+    canvas.Print(pdf + "[")          # open multipage PDF
+    keep = []                        # hold object refs until page printed
+    slot = 0
+    for name in names:
+        leaf = name[2:] if name.startswith("h_") else name
+        ov = override_for(overrides, token, leaf)
+        logy = bool(ov.get("logy", False))
+        logx = bool(ov.get("logx", False))
+        if args.autoscaleY and not logy:
+            logy = autoscale_logy(h1s[name], h2s[name])
+        slot += 1
+        canvas.cd(slot if grid else 0)
+        keep.append(draw_pair(h1s[name], h2s[name],
+                              label1, label2, logy,
+                              args.norm, logx))
+        if slot == per_page:
+            canvas.Print(pdf)        # finished page
+            if grid:
+                canvas.Clear()
+                canvas.Divide(2, 2)
+            keep = []
+            slot = 0
+    if slot > 0:                     # flush a partial final page
+        canvas.Print(pdf)
+    canvas.Print(pdf + "]")          # close multipage PDF
+
+    pages = -(-len(names) // per_page)   # ceil
+    print("  wrote {}  ({} hists, {} page{}{})".format(
+        pdf, len(names), pages, "" if pages == 1 else "s",
+        ", 2x2 landscape" if grid else ""))
+    return pages
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Overlay tuple_dumper.py histograms for two samples into "
@@ -283,48 +355,34 @@ def main(argv=None):
             print("  skip {} (no shared histograms)".format(token))
             continue
 
-        # Many histograms -> pack 4 per landscape page (2x2); otherwise one
-        # per page.
-        grid = len(common) > args.grid_threshold
-        if grid:
-            canvas = ROOT.TCanvas("c_" + token, token, 1200, 850)  # landscape
-            per_page = 4
-            canvas.Divide(2, 2)
-        else:
-            canvas = ROOT.TCanvas("c_" + token, token, 900, 650)
-            per_page = 1
+        # Two PDFs per tuple, so the filename says which is which (no need to
+        # remember how a run was invoked):
+        #   <token>_overlay.pdf      -- only pairs the KS test can run on
+        #                               (both samples non-empty), to keep long
+        #                               reports readable;
+        #   <token>_overlay_all.pdf  -- every shared pair, including the ones
+        #                               where one sample is empty (no KS).
+        # The histograms themselves always stay in the input .root files; this
+        # only decides which PDF they appear in.
+        ks_names = [n for n in common if pair_has_ks(h1s[n], h2s[n])]
+        n_skipped = len(common) - len(ks_names)
 
         pdf = os.path.join(outdir, "{}_overlay.pdf".format(token))
-        canvas.Print(pdf + "[")          # open multipage PDF
-        keep = []                        # hold object refs until page printed
-        slot = 0
-        for name in common:
-            leaf = name[2:] if name.startswith("h_") else name
-            ov = override_for(overrides, token, leaf)
-            logy = bool(ov.get("logy", False))
-            logx = bool(ov.get("logx", False))
-            if args.autoscaleY and not logy:
-                logy = autoscale_logy(h1s[name], h2s[name])
-            slot += 1
-            canvas.cd(slot if grid else 0)
-            keep.append(draw_pair(h1s[name], h2s[name],
-                                  label1, label2, logy,
-                                  args.norm, logx))
-            if slot == per_page:
-                canvas.Print(pdf)        # finished page
-                if grid:
-                    canvas.Clear()
-                    canvas.Divide(2, 2)
-                keep = []
-                slot = 0
-        if slot > 0:                     # flush a partial final page
-            canvas.Print(pdf)
-        canvas.Print(pdf + "]")          # close multipage PDF
-        n_pdf += 1
-        pages = -(-len(common) // per_page)   # ceil
-        print("  wrote {}  ({} hists, {} page{}{})".format(
-            pdf, len(common), pages, "" if pages == 1 else "s",
-            ", 2x2 landscape" if grid else ""))
+        if render_pdf(ks_names, pdf, token, h1s, h2s,
+                      overrides, label1, label2, args):
+            n_pdf += 1
+        else:
+            print("  {}: no KS-testable pairs; {}_overlay.pdf not written"
+                  .format(token, token))
+        if n_skipped:
+            print("    ({} of {} hist(s) have one empty sample -> in "
+                  "{}_overlay_all.pdf only)".format(
+                      n_skipped, len(common), token))
+
+        pdf_all = os.path.join(outdir, "{}_overlay_all.pdf".format(token))
+        if render_pdf(common, pdf_all, token, h1s, h2s,
+                      overrides, label1, label2, args):
+            n_pdf += 1
 
     print("\nDone: {} PDF(s) written to {}.".format(
         n_pdf, os.path.abspath(outdir)))

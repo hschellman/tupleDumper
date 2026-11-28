@@ -1,4 +1,4 @@
-<!-- modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-26 at 20:08 UTC -->
+<!-- modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 23:40 UTC -->
 # tupleDumper
 
 Histogram every scalar float/integer leaf of every tree ("tuple") in two
@@ -22,7 +22,7 @@ overlay.
 |------|--------------|
 | `setup.sh` | Activates the `cltest` conda env and exports `THENEWESFILE` / `THENEWCCFILE`. **Edit the dir paths first.** `source` it **once per session**. |
 | `python/tuple_dumper.py` | Reads the two inputs, writes one `<label>_<tree>.root` per input per tree, each holding one histogram per scalar numeric leaf. |
-| `python/overlay.py` | Pairs the `es_*`/`cc_*` outputs and writes one `<tree>_overlay.pdf` per tree, the two samples overlaid. |
+| `python/overlay.py` | Pairs the `es_*`/`cc_*` outputs and writes, per tree, `<tree>_overlay.pdf` (KS-testable pairs only) and `<tree>_overlay_all.pdf` (every shared pair), the two samples overlaid. |
 | `config/dune_escc.json`, `config/dune_ccbkg.json`, `config/minerva.json` | Per-leaf range/bin overrides + `ignore` lists for the samples (e.g. to clip `-99999` sentinels); DUNE configs also set a default output directory. |
 | `scripts/run_escc_test.sh` | Dumps **and** draws the DUNE ES vs CC files into a fresh timestamped run dir `test/escc/<UTC>/{root,pdf,config}`. |
 | `scripts/run_minerva_tests.sh` | Same for the MINERvA list files → `test/minerva/<UTC>/{root,pdf,config}`. |
@@ -118,7 +118,10 @@ python python/overlay.py --indir out --label1=es --label2=cc --norm \
 | `-n`, `--nbins` | Bins for floating-point leaves (default: 100). |
 | `--config FILE` | JSON per-leaf range/bin overrides + `ignore`/`floor` (see `config/dune_escc.json`, `config/minerva.json`). |
 | `--save-ranges FILE` | Where to write the binning actually used (default: `<outdir>/binning_found.json`). A UTC timestamp is inserted before `.json`. `none` disables it. |
-| `--floor X` | Require every leaf value be **strictly > X** before ranging/filling, so sentinels like `-9999` are dropped entirely (not just hidden in underflow). Overrides a `floor` in `--config`. |
+| `--floor X` | Require each leaf value be **strictly > X** before ranging/filling, so low sentinels like `-9999` are dropped. The cut is **per leaf** — an out-of-range value drops the entry from that leaf's histogram only, not the others'. Overrides a `floor` in `--config`. |
+| `--ceiling X` | Require each leaf value be **strictly < X** (same per-leaf rule as `--floor`), so blow-up/garbage values are dropped before they stretch the axis (and its 2% padding) into huge edges. **Default `1e12`**; e.g. `--ceiling 1e6` for MINERvA. Overrides a `ceiling` in `--config`; set very large to disable. |
+
+Auto-ranged axes get 2% padding on each side, **except** that a non-negative data minimum is never padded below zero — the axis just starts at `0` (genuinely negative data is still padded normally).
 | `--autoscale` | Set each leaf's axis to **mean ± 5·stddev** (over both files, clamped to the data range) instead of the full range. Leaves with an explicit `min`/`max` in `--config` are left as configured. Off by default (full range). |
 | `--omit_sz` | Skip leaves whose name ends in `_sz` (array-size counters). |
 
@@ -146,6 +149,8 @@ or a third one — to apply those ranges verbatim.
 | `--config FILE` | Reads `logy` / `logx` per leaf from the same config file. |
 | `--grid-threshold N` | Tuples with more than `N` histograms (default 100) are packed 4-per-page in a 2×2 landscape grid; smaller ones stay one-per-page. |
 | `--autoscaleY` | Auto log-Y per plot when one bin is > 5× every other bin (so a spike doesn't bury the structure). Still honors `logy` from the config. |
+
+Each run writes **two** PDFs per tree: `<tree>_overlay.pdf` holds only the pairs the KS test can run on (both samples non-empty), to keep long reports readable, and `<tree>_overlay_all.pdf` holds every shared pair including the ones where one sample is empty (no KS). The histograms always stay in the `.root` files; this only decides which PDF they land in.
 
 ## Config file format
 
@@ -179,7 +184,8 @@ Top-level keys:
 |-----|--------|
 | `outdir` | Default output directory for ROOT files and the saved binning config. Relative paths are from the current working directory; `-o/--outdir` overrides it. |
 | `nbins` | Default bin count for all float leaves (overrides `-n`); a per-leaf `nbins` still wins. |
-| `floor` | Global floor cut (same as `--floor`): drop entries with any leaf `<= floor` before ranging/filling. `--floor` on the command line overrides this. |
+| `floor` | Per-leaf lower cut (same as `--floor`): for each leaf, drop values `<= floor` before ranging/filling (that leaf's histogram only). `--floor` on the command line overrides this. |
+| `ceiling` | Per-leaf upper cut (same as `--ceiling`): for each leaf, drop values `>= ceiling`. Defaults to `1e12` when unset; MINERvA configs set a lower value (e.g. `1e5`–`1e6`). A single leaf can override it in `overrides` (below). `--ceiling` on the command line overrides the global value. |
 | `ignore` | List of leaf keys (any of the three forms above) to skip entirely — not ranged, not histogrammed. |
 | `overrides` | Map of leaf key → per-leaf settings (below). |
 
@@ -188,6 +194,7 @@ Per-leaf `overrides` fields:
 | Field | Effect |
 |-------|--------|
 | `min`, `max` | Axis bounds, used verbatim (no padding). Give one or both. Values outside land in under/overflow — this is how you hide `-99999` sentinels. |
+| `floor`, `ceiling` | This leaf's **drop-the-entry cut** (like the global `--floor`/`--ceiling`), overriding the global value for that side. `null` means no cut on that side. Kept separate from `min`/`max` on purpose: these *drop* entries before ranging, while `min`/`max` only set axis bounds (out-of-range values survive in the overflow). Use e.g. `"mc_Q2": {"ceiling": 1e9}` so a MeV² Q² leaf isn't clipped by a low global ceiling. |
 | `nbins` | Number of bins for this leaf. |
 | `logy` | `true` → `overlay.py` draws this leaf with a log y-axis. |
 | `logx` | `true` → **log-spaced bins** in the dump (so the leaf is binned logarithmically), and `overlay.py` draws it with a log x-axis. Needs a positive range; if the low edge is ≤ 0 it is clamped up (four decades below the max). |

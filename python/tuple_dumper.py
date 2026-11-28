@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 19:48 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 23:31 UTC
 """
 tuple_dumper.py
 
@@ -52,7 +52,21 @@ that tree, in both the range scan and the fill, so the ranges and histograms
 reflect the same selected subset.
 
 Other options:
-    --floor X       drop entries with any leaf <= X (sentinels) before binning
+    --floor X       per leaf, keep only values > X before ranging/filling, so
+                    low sentinels (e.g. -9999) are dropped. The cut is applied
+                    to each leaf on its own -- an out-of-range value drops the
+                    entry from THAT leaf's histogram only, never from the
+                    others'.
+    --ceiling X     per leaf, keep only values < X (same per-leaf rule as
+                    --floor), so blow-up/garbage values are dropped. Defaults
+                    to 1e12; set it smaller (e.g. 1e6 for MINERvA) to stop a
+                    few huge outliers from stretching the axis (and the 2%
+                    padding) into enormous positive/negative edges. A single
+                    leaf can opt out or use a different cut with a per-leaf
+                    "floor"/"ceiling" in its config override (null = no cut on
+                    that side) -- e.g. give a MeV^2 Q^2 leaf a high "ceiling"
+                    while the global one stays low. These override keys are
+                    separate from "min"/"max", which are only axis bounds.
     --autoscale M   trim each axis toward mean +/- Y*stddev on side M:
                     off | left | right | both  (default: left -- trims the low
                     end only and keeps the real data max, so tails stay shown)
@@ -301,11 +315,19 @@ def make_binning(lo, hi, nbins, is_integer, override=None):
     # guaranteed-empty bin beyond the filled range at each end, so the blank
     # areas on either side of the data are visible instead of the first/last
     # filled bin sitting flush against the axis edge.
+    # For a non-negative data minimum, don't let the low-side padding cross
+    # zero: a physically non-negative quantity should start its axis at 0
+    # rather than at a padded negative edge (which, for a leaf with a huge
+    # maximum, can be a large negative number).
+    def low_edge(lo, pad):
+        xlo = lo - pad
+        return 0.0 if (lo >= 0 and xlo < 0) else xlo
+
     if lo == hi:
         if is_integer:
             return (3, lo - 1.5, lo + 1.5)
         pad = abs(lo) * 0.01 if lo != 0 else 0.5
-        return (nbins, lo - pad, hi + pad)
+        return (nbins, low_edge(lo, pad), hi + pad)
     if is_integer:
         lo_i = int(ROOT.TMath.Floor(lo))
         hi_i = int(ROOT.TMath.Ceil(hi))
@@ -315,7 +337,7 @@ def make_binning(lo, hi, nbins, is_integer, override=None):
             return (span + 2, lo_i - 1.5, hi_i + 1.5)
         return (nbins, lo_i - 0.5, hi_i + 0.5)
     pad = (hi - lo) * 0.02
-    return (nbins, lo - pad, hi + pad)
+    return (nbins, low_edge(lo, pad), hi + pad)
 
 
 def positive_low(lo, hi):
@@ -385,6 +407,7 @@ def parse_jsonc(path):
 def load_config(path):
     """Load the JSON(C) config, or return an empty config."""
     empty = {"nbins": None, "overrides": {}, "ignore": [], "floor": None,
+             "ceiling": None,
              "outdir": None, "input1": None, "input2": None,
              "label1": None, "label2": None, "selection": {},
              "autoscaleY": None}
@@ -413,15 +436,26 @@ def run_output_base(config, config_path):
     return os.path.join("test", name)
 
 
-def floored(df, col, floor):
+def floored(df, col, floor, ceiling=None):
     """
-    RDataFrame node that keeps only entries with col > floor, so sentinel
-    values (e.g. -9999) are dropped before a leaf is ranged or histogrammed.
-    floor is None -> no cut.
+    RDataFrame node that keeps only entries whose value of `col` falls in the
+    open window (floor, ceiling), so sentinel/blow-up values (e.g. -9999 or a
+    1e15 garbage value) are dropped before a leaf is ranged or histogrammed.
+
+    The cut is per leaf: this builds a fresh filtered node for THIS column
+    only, so an out-of-range value removes the entry from this one leaf's
+    histogram and leaves every other leaf untouched.  (The entry-level
+    "selection" filter is the only thing that drops a whole entry across all
+    leaves.)  floor and/or ceiling of None -> no cut on that side.
     """
-    if floor is None:
+    cuts = []
+    if floor is not None:
+        cuts.append("{} > {}".format(col, repr(float(floor))))
+    if ceiling is not None:
+        cuts.append("{} < {}".format(col, repr(float(ceiling))))
+    if not cuts:
         return df
-    return df.Filter("{} > {}".format(col, repr(float(floor))))
+    return df.Filter(" && ".join(cuts))
 
 
 def combine_stats(parts):
@@ -473,6 +507,19 @@ def resolve_override(overrides, tree_path, short_name, col):
     return {}
 
 
+def leaf_cut(ov, floor, ceiling):
+    """
+    Effective (floor, ceiling) cut for one leaf.  A per-leaf "floor"/"ceiling"
+    in the override dict replaces the global value for that side -- so e.g. a
+    MeV^2 Q^2 leaf can keep a high ceiling while the global one stays low.
+    These are the drop-the-entry cut (see floored()), kept as their own keys so
+    they never get confused with "min"/"max", which are just axis bounds (out-
+    of-range values fall into the under/overflow rather than being dropped).
+    A JSON null for either key means "no cut on that side" for this leaf.
+    """
+    return (ov.get("floor", floor), ov.get("ceiling", ceiling))
+
+
 def resolve_selection(selection, tree_path, short_name):
     """
     Pick the entry-level selection (an RDataFrame Filter expression) for one
@@ -502,7 +549,7 @@ def timestamped_path(path):
 
 
 def write_found_config(path, found, ignore, default_nbins, created=None,
-                       floor=None, selection=None):
+                       floor=None, selection=None, ceiling=None):
     """
     Write a config-format JSON of the binning actually used, so it can be
     reused verbatim (--config) on another file to get identical axes.
@@ -511,11 +558,13 @@ def write_found_config(path, found, ignore, default_nbins, created=None,
     doc = {
         "_comment": "Auto-generated by tuple_dumper.py: the binning actually "
                     "used for this run. Pass it back with --config to apply "
-                    "these exact ranges (and the same ignore/floor/selection) "
-                    "to another file. Edit freely; keys are 'tree/path:leaf'.",
+                    "these exact ranges (and the same ignore/floor/ceiling/"
+                    "selection) to another file. Edit freely; keys are "
+                    "'tree/path:leaf'.",
         "created": created,
         "nbins": default_nbins,
         "floor": floor,
+        "ceiling": ceiling,
         "ignore": sorted(ignore),
         "selection": selection or {},
         "overrides": {k: found[k] for k in sorted(found)},
@@ -560,7 +609,8 @@ def build_dataframe(tree_path, files, limit):
     return df
 
 
-def scan_input(info, limit, ignore, floor, omit_sz, autoscale, selection):
+def scan_input(info, limit, ignore, floor, ceiling, omit_sz, autoscale,
+               selection, overrides):
     """
     Pass 1 for ONE input: scan every tree and return (num, strc) where
         num[tree_path][col]  = (lo, hi, is_integer, stat_or_None)
@@ -589,7 +639,9 @@ def scan_input(info, limit, ignore, floor, omit_sz, autoscale, selection):
             continue
         booked = []
         for col, _tname, is_int in kept:
-            node = floored(df, col, floor)
+            lf, cl = leaf_cut(resolve_override(overrides, tree_path, short, col),
+                              floor, ceiling)
+            node = floored(df, col, lf, cl)
             if autoscale:
                 booked.append((col, is_int, node.Min(col), node.Max(col),
                                node.Count(), node.Mean(col), node.StdDev(col)))
@@ -620,7 +672,8 @@ def scan_input(info, limit, ignore, floor, omit_sz, autoscale, selection):
     return num, strc
 
 
-def fill_input(info, binning, limit, floor, outdir, selection):
+def fill_input(info, binning, limit, floor, ceiling, outdir, selection,
+               overrides):
     """
     Pass 2 for ONE input: write one output ROOT file per tree, filling the
     numeric histograms from a fresh event loop and the string (categorical)
@@ -670,7 +723,9 @@ def fill_input(info, binning, limit, floor, outdir, selection):
             else:
                 _kind, nb, xlo, xhi = spec
                 model = ROOT.RDF.TH1DModel(title[0], title[1], nb, xlo, xhi)
-            node = floored(df, col, floor)
+            lf, cl = leaf_cut(resolve_override(overrides, tree_path, short, col),
+                              floor, ceiling)
+            node = floored(df, col, lf, cl)
             hists.append((col, node.Histo1D(model, col)))
 
         out_name = "{}_{}.root".format(info["label"], info["tokens"][tree_path])
@@ -746,9 +801,18 @@ def main(argv=None):
                              "keep distinct versions. Reuse it with --config. "
                              "Pass 'none' to disable.")
     parser.add_argument("--floor", type=float, default=None,
-                        help="require every leaf value be strictly > FLOOR "
-                             "before ranging/filling, dropping sentinels like "
-                             "-9999 entirely (overrides a 'floor' in --config)")
+                        help="per leaf, keep only values strictly > FLOOR "
+                             "before ranging/filling, dropping low sentinels "
+                             "like -9999. The cut is per leaf, so it drops the "
+                             "entry only from that leaf's histogram (overrides "
+                             "a 'floor' in --config)")
+    parser.add_argument("--ceiling", type=float, default=None,
+                        help="per leaf, keep only values strictly < CEILING "
+                             "before ranging/filling (same per-leaf rule as "
+                             "--floor), dropping blow-up/garbage values that "
+                             "would otherwise stretch the axis. Default 1e12; "
+                             "e.g. --ceiling 1e6 for MINERvA. Overrides a "
+                             "'ceiling' in --config; set very large to disable")
     parser.add_argument("--autoscale", choices=["off", "left", "right", "both"],
                         default="left",
                         help="trim each leaf's axis toward mean +/- 5*stddev "
@@ -795,12 +859,18 @@ def main(argv=None):
     selection = config["selection"] or {}
     default_nbins = config["nbins"] if config["nbins"] else args.nbins
     floor = args.floor if args.floor is not None else config["floor"]
+    # Ceiling: CLI wins, else config, else a high default of 1e12 so run-away
+    # values never stretch the axis even when no config sets one. Per leaf,
+    # exactly like the floor.
+    ceiling = args.ceiling if args.ceiling is not None else config["ceiling"]
+    if ceiling is None:
+        ceiling = 1e12
     if args.config:
         print("Loaded {} leaf override(s) and {} ignore rule(s) from {}".format(
             len(overrides), len(ignore), args.config))
     if floor is not None:
-        print("Floor cut: keeping only entries with each leaf > {}".format(
-            floor))
+        print("Floor cut: per leaf, keeping only values > {}".format(floor))
+    print("Ceiling cut: per leaf, keeping only values < {:g}".format(ceiling))
     for key in sorted(selection):
         print("Selection [{}]: keep entries with  {}".format(
             key, selection[key]))
@@ -920,8 +990,9 @@ def main(argv=None):
     # Scan each input (optionally the two in parallel processes), then MERGE the
     # partials deterministically so the output never depends on worker ordering.
     scan_fn = partial(scan_input, limit=args.limit, ignore=ignore, floor=floor,
-                      omit_sz=args.omit_sz, autoscale=need_stats,
-                      selection=selection)
+                      ceiling=ceiling, omit_sz=args.omit_sz,
+                      autoscale=need_stats, selection=selection,
+                      overrides=overrides)
     scanned = run_per_input(scan_fn, per_file, mode, nworkers)
 
     # ranges[tree_path][col] = [lo, hi]; integer[tree_path][col] = bool
@@ -999,6 +1070,14 @@ def main(argv=None):
                 entry["min"], entry["max"] = xlo, xhi
             if ov.get("logy"):
                 entry["logy"] = True
+            # Carry a per-leaf floor/ceiling override into the saved config so
+            # reusing it reproduces the SAME cut (the global floor/ceiling are
+            # written at the top level; these record only where a leaf differs).
+            lf, cl = leaf_cut(ov, floor, ceiling)
+            if lf != floor:
+                entry["floor"] = lf
+            if cl != ceiling:
+                entry["ceiling"] = cl
             found["{}:{}".format(tree_path, col)] = entry
             if ov:
                 print("  override {}:{} -> {}".format(short, col, b_t[col]))
@@ -1027,7 +1106,7 @@ def main(argv=None):
     if str(save_path).lower() != "none":
         save_path, created = timestamped_path(save_path)
         write_found_config(save_path, found, ignore, default_nbins, created,
-                           floor, selection)
+                           floor, selection, ceiling)
         print("\nSaved binning of {} leaves -> {}".format(
             len(found), save_path))
 
@@ -1035,7 +1114,8 @@ def main(argv=None):
     print("\nPass 2/2: filling histograms -> {} ...".format(
         os.path.abspath(outdir)))
     fill_fn = partial(fill_input, binning=binning, limit=args.limit,
-                      floor=floor, outdir=outdir, selection=selection)
+                      floor=floor, ceiling=ceiling, outdir=outdir,
+                      selection=selection, overrides=overrides)
     n_out = sum(run_per_input(fill_fn, per_file, mode, nworkers))
 
     print("\nDone: {} output file(s) written.".format(n_out))
