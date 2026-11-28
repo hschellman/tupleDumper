@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 03:28 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 19:48 UTC
 """
 tuple_dumper.py
 
@@ -53,9 +53,11 @@ reflect the same selected subset.
 
 Other options:
     --floor X       drop entries with any leaf <= X (sentinels) before binning
-    --autoscale M   trim each axis toward mean +/- 5*stddev on side M:
+    --autoscale M   trim each axis toward mean +/- Y*stddev on side M:
                     off | left | right | both  (default: left -- trims the low
                     end only and keeps the real data max, so tails stay shown)
+    --autoscaleY N  Y, the number of stddevs kept on each trimmed side
+                    (default 5); 0 disables autoscaling. Also a config key.
     --omit_sz       skip array-size counter leaves (names ending in _sz)
     --processors N  1 = single process (default; best for spinning disk),
                     2 = run the two inputs in separate processes (true
@@ -153,7 +155,7 @@ def resolve_inputs(spec):
         # try checking the pnfs area:
         for f in missing:
             if "pnfs" not in f:
-                stillmissing.append[f]
+                stillmissing.append(f)
                 continue
                   
             nfsname = f.replace("root://fndcadoor.fnal.gov:1094/pnfs/fnal.gov/usr","/pnfs")
@@ -161,14 +163,14 @@ def resolve_inputs(spec):
             
             if not os.path.exists(nfsname): 
                 print ("fails nfs", f)
-                stillmissing.append[f]
+                stillmissing.append(f)
                 continue
 
-            # special case of almost empty minerva files
-            if os.path.getsize(nfsname) < 1000000:
-                print ("skipping a very small file: ",f)
-                files.remove(f)
-                continue
+            # # special case of almost empty minerva files
+            # if os.path.getsize(nfsname) < 1000000:
+            #     print ("skipping a very small file: ",f)
+            #     files.remove(f)
+            #     continue
             
 
         if len(stillmissing) > 0:
@@ -384,7 +386,8 @@ def load_config(path):
     """Load the JSON(C) config, or return an empty config."""
     empty = {"nbins": None, "overrides": {}, "ignore": [], "floor": None,
              "outdir": None, "input1": None, "input2": None,
-             "label1": None, "label2": None, "selection": {}}
+             "label1": None, "label2": None, "selection": {},
+             "autoscaleY": None}
     if not path:
         return empty
     if not os.path.isfile(path):
@@ -432,11 +435,21 @@ def combine_stats(parts):
         return None
     mean = sum(p[0] * p[1] for p in parts) / n
     # Pool the sums of squared deviations: SS_i = (n_i - 1) * s_i^2.
+    # Use plain multiplication rather than ** 2: a leaf whose sentinel/garbage
+    # values are no longer removed by a selection/floor cut can have an
+    # enormous mean and stddev, and (mi - mean) ** 2 then exceeds the float
+    # range and raises OverflowError.  Multiplication saturates to inf instead.
     ss = 0.0
     for ni, mi, si in parts:
         if ni > 0:
-            ss += (ni - 1) * si * si + ni * (mi - mean) ** 2
+            dev = mi - mean
+            ss += (ni - 1) * si * si + ni * dev * dev
     var = ss / (n - 1)
+    # Non-finite mean/variance means the leaf's values are too large to yield
+    # meaningful autoscale statistics; report "no usable stats" so the caller
+    # leaves the range untrimmed rather than propagating inf/nan into the edges.
+    if not (math.isfinite(mean) and math.isfinite(var)):
+        return None
     return n, mean, math.sqrt(var) if var > 0 else 0.0
 
 
@@ -746,6 +759,11 @@ def main(argv=None):
                              "'both' trims both, 'off' uses the full "
                              "[min, max] range. Leaves with an explicit "
                              "min/max in --config are always left as configured.")
+    parser.add_argument("--autoscaleY", type=int, default=None, metavar="N",
+                        help="number of standard deviations to keep on each "
+                             "autoscaled side (the Y in mean +/- Y*stddev); "
+                             "0 disables autoscaling just like --autoscale off. "
+                             "Default 5. Overrides an 'autoscaleY' in --config.")
     parser.add_argument("--omit_sz", action="store_true",
                         help="skip leaves whose name ends in '_sz' (array-size "
                              "counters)")
@@ -786,14 +804,22 @@ def main(argv=None):
     for key in sorted(selection):
         print("Selection [{}]: keep entries with  {}".format(
             key, selection[key]))
-    need_stats = args.autoscale != "off"
+    # autoscaleY is the number of stddevs kept on each trimmed side; 0 disables
+    # autoscaling entirely. A command-line --autoscaleY wins, else the --config
+    # "autoscaleY", else the historical default of 5.
+    nsigma = (args.autoscaleY if args.autoscaleY is not None
+              else config["autoscaleY"] if config["autoscaleY"] is not None
+              else 5)
+    need_stats = args.autoscale != "off" and nsigma != 0
     if need_stats:
         sides = {"left": "low end", "right": "high end",
                  "both": "both ends"}[args.autoscale]
-        print("Autoscale: {} -- trim the {} toward mean +/- 5*stddev.".format(
-            args.autoscale, sides))
-    else:
+        print("Autoscale: {} -- trim the {} toward mean +/- {}*stddev.".format(
+            args.autoscale, sides, nsigma))
+    elif args.autoscale == "off":
         print("Autoscale: off -- full [min, max] data range.")
+    else:
+        print("Autoscale: off (autoscaleY=0) -- full [min, max] data range.")
 
     # Input files and labels: a command-line flag wins, else the --config
     # ("input1"/"input2"/"label1"/"label2"), else the legacy env vars.
@@ -825,20 +851,67 @@ def main(argv=None):
     if not os.path.isdir(outdir):
         os.makedirs(outdir)
 
-    # Discover trees in each file.  per_file: list of dicts, in file order:
-    #   {"stem", "path", "trees": [(tree_path, short_name), ...]}
+    # Discover trees and the reference schema from the FIRST file of each input,
+    # then preflight the remaining files.  Every file chained for a tree must
+    # contain that tree AND all of the first file's branches for it: a file
+    # missing a tree or any branch (e.g. the ev_* run/gate leaves, which every
+    # valid entry carries) is dropped with a warning and the run continues on
+    # the rest.  Without this, RDataFrame sets up its column readers from the
+    # first file and aborts mid-loop the moment it reaches a file lacking one of
+    # those branches ("error while notifying the proxies" / TChain LoadTree -6).
+    # per_file: list of dicts, in file order:
+    #   {"stem", "label", "files", "trees": [(tree_path, short_name), ...], ...}
     per_file = []
     for spec, want_label in zip(specs, labels):
         file_list, stem = resolve_inputs(spec)
-        f = open_file(file_list[0])          # structure from the first file
-        trees = find_trees(f)
-        f.Close()
+        f0 = open_file(file_list[0])         # structure/schema from first file
+        trees = find_trees(f0)
+        ref_branches = {}                    # tree_path -> set(branch names)
+        for tp, _short in trees:
+            t0 = f0.Get(tp)
+            ref_branches[tp] = set(b.GetName() for b in t0.GetListOfBranches())
+        f0.Close()
         label = want_label or short_label(stem)
-        per_file.append({"stem": stem, "label": label, "files": file_list,
+
+        # Keep the first file (it defines the schema), preflight the rest.
+        good_files = [file_list[0]]
+        for fn in file_list[1:]:
+            ff = ROOT.TFile.Open(fn)
+            if (not ff) or ff.IsZombie():
+                print("  WARNING: skipping unreadable file: {}".format(fn))
+                if ff:
+                    ff.Close()
+                continue
+            reason = None
+            for tp, _short in trees:
+                t = ff.Get(tp)
+                if not t:
+                    reason = "missing tree '{}'".format(tp)
+                    break
+                missing = ref_branches[tp] - set(
+                    b.GetName() for b in t.GetListOfBranches())
+                if missing:
+                    reason = ("{} missing {} branch(es), e.g. {}".format(
+                        tp, len(missing), ", ".join(sorted(missing)[:5])))
+                    break
+            ff.Close()
+            if reason:
+                print("  WARNING: skipping {} -- {}".format(
+                    os.path.basename(fn), reason))
+                continue
+            good_files.append(fn)
+
+        per_file.append({"stem": stem, "label": label, "files": good_files,
                          "trees": trees, "tokens": tree_tokens(trees)})
         print("\n{}".format(spec))
-        print("  label: {}  ({} file{} chained)".format(
-            label, len(file_list), "" if len(file_list) == 1 else "s"))
+        nskip = len(file_list) - len(good_files)
+        if nskip:
+            print("  label: {}  ({} of {} file{} chained; {} skipped on schema "
+                  "mismatch)".format(label, len(good_files), len(file_list),
+                                     "" if len(file_list) == 1 else "s", nskip))
+        else:
+            print("  label: {}  ({} file{} chained)".format(
+                label, len(good_files), "" if len(good_files) == 1 else "s"))
         for tp, _short in trees:
             print("  tree : {}".format(tp))
 
@@ -889,8 +962,8 @@ def main(argv=None):
         short = short_of.get(tree_path, tree_path)
         for col, (lo, hi) in cols.items():
             ov = resolve_override(overrides, tree_path, short, col)
-            # --autoscale: trim the data range toward mean +/- 5 stddev (pooled
-            # over both files) on the chosen side(s). 'left' moves the low edge
+            # --autoscale: trim the data range toward mean +/- nsigma stddev
+            # (pooled over both files) on the chosen side(s). 'left' moves the low edge
             # up but keeps the real data max (so long tails stay visible),
             # 'right' moves the high edge down, 'both' does both. Skipped when
             # the config fixes this leaf's min/max.
@@ -900,9 +973,9 @@ def main(argv=None):
                     _n, mean, std = st
                     new_lo, new_hi = lo, hi
                     if args.autoscale in ("left", "both"):
-                        new_lo = max(lo, mean - 5.0 * std)
+                        new_lo = max(lo, mean - nsigma * std)
                     if args.autoscale in ("right", "both"):
-                        new_hi = min(hi, mean + 5.0 * std)
+                        new_hi = min(hi, mean + nsigma * std)
                     if new_hi > new_lo:
                         lo, hi = new_lo, new_hi
             nb, xlo, xhi = make_binning(lo, hi, default_nbins,
