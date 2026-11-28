@@ -149,8 +149,31 @@ def resolve_inputs(spec):
         stem = input_stem(spec)
     missing = [f for f in files if not os.path.exists(f)]
     if missing:
-        sys.exit("ERROR: {} input file(s) not found, e.g.:\n  {}".format(
-            len(missing), "\n  ".join(missing[:5])))
+        stillmissing = []
+        # try checking the pnfs area:
+        for f in missing:
+            if "pnfs" not in f:
+                stillmissing.append[f]
+                continue
+                  
+            nfsname = f.replace("root://fndcadoor.fnal.gov:1094/pnfs/fnal.gov/usr","/pnfs")
+
+            
+            if not os.path.exists(nfsname): 
+                print ("fails nfs", f)
+                stillmissing.append[f]
+                continue
+
+            # special case of almost empty minerva files
+            if os.path.getsize(nfsname) < 1000000:
+                print ("skipping a very small file: ",f)
+                files.remove(f)
+                continue
+            
+
+        if len(stillmissing) > 0:
+            sys.exit("ERROR: {} input file(s) not found, e.g.:\n  {}".format(
+                len(stillmissing), "\n  ".join(stillmissing[:5])))
     return files, stem
 
 
