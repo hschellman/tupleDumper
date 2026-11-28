@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-27 at 18:12 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 03:28 UTC
 """
 overlay.py
 
@@ -44,7 +44,7 @@ import ROOT
 
 # Reuse the config helpers from tuple_dumper so override keys behave the same.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tuple_dumper import load_config   # noqa: E402
+from tuple_dumper import load_config, run_output_base   # noqa: E402
 
 ROOT.gROOT.SetBatch(True)
 ROOT.gErrorIgnoreLevel = ROOT.kWarning
@@ -238,18 +238,32 @@ def main(argv=None):
     parser.add_argument("--autoscaleY", dest="autoscaleY", action="store_true",
                         help="auto log-Y when one bin is > 5x every other bin "
                              "(per plot; also honors 'logy' from the config)")
+    parser.add_argument("--run-stamp", dest="run_stamp", default=None,
+                        help="read the histograms from <outdir>/RUN_STAMP/root "
+                             "and write the PDFs to <outdir>/RUN_STAMP/pdf, "
+                             "where <outdir> comes from the config (same run "
+                             "dir tuple_dumper.py --run-stamp wrote). Used by "
+                             "scripts/runtest.sh; overrides --indir/-o.")
     args = parser.parse_args(argv)
 
-    outdir = args.outdir or args.indir
+    cfg = load_config(args.config)
+    # With --run-stamp, read/write the self-contained run dir that
+    # tuple_dumper.py --run-stamp created; otherwise use --indir / -o directly.
+    if args.run_stamp:
+        base = run_output_base(cfg, args.config)
+        indir = os.path.join(base, args.run_stamp, "root")
+        outdir = os.path.join(base, args.run_stamp, "pdf")
+    else:
+        indir = args.indir
+        outdir = args.outdir or args.indir
     if not os.path.isdir(outdir):
         os.makedirs(outdir)
-    cfg = load_config(args.config)
     overrides = cfg["overrides"]
     # Labels: a command-line flag wins, else the config, else the es/cc default.
     label1 = args.label1 or cfg.get("label1") or "es"
     label2 = args.label2 or cfg.get("label2") or "cc"
 
-    pattern = os.path.join(args.indir, "{}_*.root".format(label1))
+    pattern = os.path.join(indir, "{}_*.root".format(label1))
     files1 = sorted(glob.glob(pattern))
     if not files1:
         sys.exit("No files matching {}".format(pattern))
@@ -258,7 +272,7 @@ def main(argv=None):
     n_pdf = 0
     for f1 in files1:
         token = os.path.basename(f1)[len(prefix1):-len(".root")]
-        f2 = os.path.join(args.indir, "{}_{}.root".format(label2, token))
+        f2 = os.path.join(indir, "{}_{}.root".format(label2, token))
         if not os.path.exists(f2):
             print("  skip {} (no matching {} file)".format(token, label2))
             continue

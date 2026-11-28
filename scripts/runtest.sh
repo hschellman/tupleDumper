@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-27 at 17:52 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 03:28 UTC
 #
 # runtest.sh -- GENERIC config-driven dump + overlay. One script for any test
-# (DUNE escc, DUNE ccbkg, MINERvA, ...): it reads the two inputs and their
-# labels straight out of the --config JSON
+# (DUNE escc, DUNE ccbkg, MINERvA, ...).
 #
-#     "input1": "...", "label1": "...",
-#     "input2": "...", "label2": "...",
+# This script deliberately does NOT parse the config itself. It just hands the
+# --config straight to python/tuple_dumper.py and python/overlay.py and lets
+# THEM read the inputs/labels/outdir and create whatever directory structure is
+# missing. The only thing it adds is a fresh per-run timestamp (--run-stamp),
+# so each run lands in its own self-contained directory:
 #
-# ($VARS and ~ in the input paths are expanded), runs python/tuple_dumper.py to
-# dump the histograms, then python/overlay.py to build the overlay PDFs. It
-# COMPLAINS and stops if any of those four fields is missing from the config,
-# or if an input file cannot be found.
+#     <config outdir>/<UTC stamp>/root    histograms (tuple_dumper.py)
+#     <config outdir>/<UTC stamp>/config  the binning actually used
+#     <config outdir>/<UTC stamp>/pdf     overlay PDFs (overlay.py)
+#
+# Defaults (limit, processors, autoscale, ...) live in the python code, not
+# here: any option you do not pass is simply left off, so tuple_dumper.py /
+# overlay.py apply their own defaults.
 #
 # Usage (RUN it, do NOT 'source' it).  Every option takes a short OR long form
 # (and a long option may be written --opt=value), matching tuple_dumper.py:
@@ -20,18 +25,13 @@
 #   scripts/runtest.sh -h | --help
 #
 #   -c, --config CONFIG      path to the JSON config (required).
-#   -l, --limit LIMIT        max entries read per tuple (default 50000). Pass 0
-#                            for all (slow: the TP trees have 120-180M entries).
-#   -p, --processors PROCS   1 = single process (default, safe for spinning
-#                            disk), 2 = run the two inputs in separate processes
-#                            (true parallelism, no GIL).
+#   -l, --limit LIMIT        max entries read per tuple (default in
+#                            tuple_dumper.py). Pass 0 for all (slow).
+#   -p, --processors PROCS   1 = single process, 2 = the two inputs in separate
+#                            processes (default in tuple_dumper.py).
 #   -a, --autoscale MODE     axis trimming: off | left | right | both
-#                            (default left -- trim the low end only, keep the
-#                            real data max so long tails stay visible).
+#                            (default in tuple_dumper.py).
 #   -h, --help               show usage and exit.
-#
-# Output goes under the config's "outdir" (default test/<config-name>), in a
-# fresh timestamped run dir:  <outdir>/<UTC>/{root,pdf,config}.
 #
 # Run `source setup.sh` ONCE per session first -- it activates the cltest conda
 # environment AND exports the env vars that the config's $VARS expand to.
@@ -62,20 +62,20 @@ runtest.sh -- generic config-driven histogram dump + overlay.
 Usage:
   scripts/runtest.sh -c CONFIG [-l LIMIT] [-p PROCESSORS] [-a MODE]
 
-Options (each takes a short OR long form):
+Options (each takes a short OR long form; defaults live in the python code):
   -c, --config CONFIG        JSON config carrying input1/label1/input2/label2
-                             (required), e.g.  config/dune_ccbkg.json
-  -l, --limit LIMIT          max entries read per tuple (default 50000;
-                             0 = all, slow)
-  -p, --processors PROCS     1 = single process (default, safe for spinning
-                             disk), 2 = run the two inputs in separate
-                             processes (true parallelism, no GIL)
-  -a, --autoscale MODE       trim axes toward mean+/-5*stddev: off | left |
-                             right | both (default left = trim low end only,
-                             keep the real data max so tails stay visible)
+                             and outdir (required), e.g. config/dune_ccbkg.json
+  -l, --limit LIMIT          max entries read per tuple (0 = all, slow)
+  -p, --processors PROCS     1 = single process, 2 = the two inputs in
+                             separate processes
+  -a, --autoscale MODE       trim axes toward mean +/- 5*stddev:
+                             off | left | right | both
   -h, --help                 show this help and exit
 
-A long option may also be written --opt=value.
+A long option may also be written --opt=value. Any option you omit is left off
+so tuple_dumper.py / overlay.py use their own default. The two inputs, their
+labels and the output directory are read from the config by the python code,
+which also creates any missing directories.
 
 First run 'source setup.sh' once per session (activates the cltest conda env
 and exports the $VARS that the config's input paths expand to).
@@ -83,9 +83,10 @@ USG
 }
 
 CONFIG=""
-LIMIT=50000
-PROCESSORS=1
-AUTOSCALE=left
+# Optional dump flags are collected only when actually given, so we never
+# impose a default here -- tuple_dumper.py owns the defaults.
+DUMP_OPTS=()
+
 # No arguments at all: show usage and stop.
 if [ "$#" -eq 0 ]; then
     echo "ERROR: no arguments given." >&2
@@ -94,8 +95,6 @@ if [ "$#" -eq 0 ]; then
     exit 1
 fi
 
-# Accept both short (-c) and long (--config, --config=VAL) forms for every
-# option, so the flags match tuple_dumper.py / overlay.py throughout.
 need_arg() {   # need_arg <flag> <value>
     if [ -z "${2:-}" ]; then
         echo "ERROR: option $1 requires an argument." >&2
@@ -104,15 +103,15 @@ need_arg() {   # need_arg <flag> <value>
 }
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        -c|--config)      need_arg "$1" "${2:-}"; CONFIG="$2";     shift 2;;
-        -l|--limit)       need_arg "$1" "${2:-}"; LIMIT="$2";      shift 2;;
-        -p|--processors)  need_arg "$1" "${2:-}"; PROCESSORS="$2"; shift 2;;
-        -a|--autoscale)   need_arg "$1" "${2:-}"; AUTOSCALE="$2";  shift 2;;
+        -c|--config)      need_arg "$1" "${2:-}"; CONFIG="$2";                 shift 2;;
+        -l|--limit)       need_arg "$1" "${2:-}"; DUMP_OPTS+=(--limit "$2");      shift 2;;
+        -p|--processors)  need_arg "$1" "${2:-}"; DUMP_OPTS+=(--processors "$2"); shift 2;;
+        -a|--autoscale)   need_arg "$1" "${2:-}"; DUMP_OPTS+=(--autoscale "$2");  shift 2;;
         -h|--help)        usage; exit 0;;
-        --config=*)       CONFIG="${1#*=}";     shift;;
-        --limit=*)        LIMIT="${1#*=}";      shift;;
-        --processors=*)   PROCESSORS="${1#*=}"; shift;;
-        --autoscale=*)    AUTOSCALE="${1#*=}";  shift;;
+        --config=*)       CONFIG="${1#*=}";                        shift;;
+        --limit=*)        DUMP_OPTS+=(--limit "${1#*=}");          shift;;
+        --processors=*)   DUMP_OPTS+=(--processors "${1#*=}");     shift;;
+        --autoscale=*)    DUMP_OPTS+=(--autoscale "${1#*=}");      shift;;
         --)            shift; break;;
         -*)            echo "ERROR: unknown option '$1'." >&2
                        echo >&2; usage; exit 1;;
@@ -134,6 +133,9 @@ if [ -z "$CONFIG" ]; then
     exit 1
 fi
 [ -f "$CONFIG" ] || { echo "ERROR: config file not found: $CONFIG" >&2; exit 1; }
+# Absolute-ize the config now (while still in the invoking directory), so the
+# later 'cd' to the project root does not change which file python opens.
+CONFIG="$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")"
 
 # --- check that setup.sh has been sourced this session --------------------
 if ! python -c "import ROOT" >/dev/null 2>&1; then
@@ -147,98 +149,45 @@ if [ "${CONDA_DEFAULT_ENV:-}" != "cltest" ]; then
     echo "         Did you 'source setup.sh'? Continuing anyway." >&2
 fi
 
-# --- pull the inputs/labels/outdir out of the config ----------------------
-# Done in Python so JSONC parsing and $VAR/~ expansion match tuple_dumper.py
-# exactly. The helper exits non-zero (with a message) if any of the four
-# required fields is missing or an input file is absent.
-FIELDS="$(PROJECT="$PROJECT" CONFIG="$CONFIG" python - <<'PY'
-import os, sys
-sys.path.insert(0, os.path.join(os.environ["PROJECT"], "python"))
-from tuple_dumper import load_config, resolve_inputs
+# Run from the project root so a relative "outdir" in the config resolves there
+# (the python tools create the run directory under it).
+cd "$PROJECT"
 
-cfg = load_config(os.environ["CONFIG"])
-missing = [k for k in ("input1", "label1", "input2", "label2") if not cfg.get(k)]
-if missing:
-    sys.exit("ERROR: config {} is missing required field(s): {}.\n"
-             "       Add them, e.g.  \"input1\": \"$THENEWCCFILE\", "
-             "\"label1\": \"cc\", \"input2\": ..., \"label2\": ...".format(
-                 os.environ["CONFIG"], ", ".join(missing)))
-
-# resolve_inputs() exits with a clear message if a file/list is missing.
-in1, _ = resolve_inputs(cfg["input1"])
-in2, _ = resolve_inputs(cfg["input2"])
-
-outdir = cfg.get("outdir") or os.path.join(
-    "test", os.path.splitext(os.path.basename(os.environ["CONFIG"]))[0])
-
-# Five lines, fixed order: label1, label2, input1-desc, input2-desc, outdir.
-# The shell reads them with `read` (one whole line each), so values may
-# contain spaces/parens.
-print(cfg["label1"])
-print(cfg["label2"])
-print("{} ({} file{})".format(in1[0], len(in1), "" if len(in1) == 1 else "s"))
-print("{} ({} file{})".format(in2[0], len(in2), "" if len(in2) == 1 else "s"))
-print(outdir)
-PY
-)" || exit 1
-{
-    IFS= read -r LABEL1
-    IFS= read -r LABEL2
-    IFS= read -r IN1
-    IFS= read -r IN2
-    IFS= read -r OUTBASE
-} <<EOF
-$FIELDS
-EOF
-
-# Make a relative outdir project-relative.
-case "$OUTBASE" in
-    /*) ;;
-    *)  OUTBASE="$PROJECT/$OUTBASE";;
-esac
-
+# One timestamp for this run; both python steps share it via --run-stamp so
+# they write into (and read from) the same fresh <outdir>/<stamp>/ directory.
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-RUNDIR="$OUTBASE/$STAMP"
-OUTROOT="$RUNDIR/root"
-OUTPDF="$RUNDIR/pdf"
-SAVED="$RUNDIR/config/binning_found.json"
-mkdir -p "$OUTROOT" "$OUTPDF" "$(dirname "$SAVED")"
 
 echo "=============================================================="
 echo " tupleDumper runtest"
-echo "   config   : $CONFIG"
-echo "   input1   : $IN1   [label: $LABEL1]"
-echo "   input2   : $IN2   [label: $LABEL2]"
-echo "   limit    : $LIMIT entries/tuple"
-echo "   processors: $PROCESSORS"
-echo "   autoscale: $AUTOSCALE"
-echo "   run dir  : $RUNDIR"
-echo "              (root/  pdf/  config/binning_found_<UTC>.json)"
+echo "   config    : $CONFIG"
+echo "   run stamp : $STAMP"
+if [ "${#DUMP_OPTS[@]}" -gt 0 ]; then
+    echo "   options   : ${DUMP_OPTS[*]}"
+else
+    echo "   options   : (none -- using tuple_dumper.py defaults)"
+fi
+echo "   output    : <config outdir>/$STAMP/{root,config,pdf}"
+echo "               (resolved and created by the python code)"
 echo "=============================================================="
 
 echo
 echo ">>> Step 1/2: dumping histograms ..."
 python "$PROJECT/python/tuple_dumper.py" \
     --config "$CONFIG" \
-    --limit "$LIMIT" \
-    --processors "$PROCESSORS" \
-    --autoscale "$AUTOSCALE" \
-    --save-ranges "$SAVED" \
+    --run-stamp "$STAMP" \
     --omit_sz \
-    -o "$OUTROOT"
+    ${DUMP_OPTS[@]+"${DUMP_OPTS[@]}"}
 
 echo
 echo ">>> Step 2/2: building overlay PDFs ..."
 python "$PROJECT/python/overlay.py" \
-    --indir "$OUTROOT" \
     --config "$CONFIG" \
+    --run-stamp "$STAMP" \
     --norm \
-    --autoscaleY \
-    -o "$OUTPDF"
+    --autoscaleY
 
 echo
-echo "Done.  Everything for this run is under:"
-echo "  $RUNDIR"
-echo "    root/   (histograms)"
-echo "    pdf/    (overlays)"
-echo "    config/ (binning_found_<UTC>.json)"
+echo "Done. Everything for this run is under the config's outdir, in:"
+echo "    $STAMP/root/    (histograms)"
+echo "    $STAMP/config/  (binning actually used)"
+echo "    $STAMP/pdf/     (overlays)"

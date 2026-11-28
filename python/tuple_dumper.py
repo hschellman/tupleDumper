@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-27 at 18:12 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 03:28 UTC
 """
 tuple_dumper.py
 
@@ -372,6 +372,21 @@ def load_config(path):
     return cfg
 
 
+def run_output_base(config, config_path):
+    """
+    Base output directory for a run: the config's "outdir" if set, else
+    test/<config-basename> (matching the old scripts/runtest.sh default).
+    Returned as given (relative paths resolve against the current directory);
+    runtest.sh runs these tools from the project root so they land there.
+    """
+    base = config.get("outdir")
+    if base:
+        return base
+    name = (os.path.splitext(os.path.basename(config_path))[0]
+            if config_path else "run")
+    return os.path.join("test", name)
+
+
 def floored(df, col, floor):
     """
     RDataFrame node that keeps only entries with col > floor, so sentinel
@@ -670,8 +685,10 @@ def main(argv=None):
     parser.add_argument("--label2", help="output filename prefix for input2 "
                         "(default: config 'label2', else a shortened form of "
                         "its filename)")
-    parser.add_argument("-l", "--limit", type=int, default=0,
-                        help="max entries read per tuple (0 = all).")
+    parser.add_argument("-l", "--limit", type=int, default=50000,
+                        help="max entries read per tuple (default 50000; "
+                             "0 = all -- slow, the TP trees have 120-180M "
+                             "entries).")
     parser.add_argument("-p", "--processors", type=int, default=1,
                         help="process-level parallelism (default 1 = single, "
                              "safe for spinning disk). 2 = process input1 and "
@@ -709,11 +726,29 @@ def main(argv=None):
     parser.add_argument("--omit_sz", action="store_true",
                         help="skip leaves whose name ends in '_sz' (array-size "
                              "counters)")
+    parser.add_argument("--run-stamp", dest="run_stamp", default=None,
+                        help="put this run under a fresh subdirectory "
+                             "<outdir>/RUN_STAMP/ (root/ holds the histograms, "
+                             "config/ the saved binning). Used by "
+                             "scripts/runtest.sh so each run is self-contained; "
+                             "the directories are created here as needed. "
+                             "Omit to write straight into --outdir.")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
-    outdir = (args.outdir if args.outdir is not None
-              else config["outdir"] or os.getcwd())
+    # Where output goes. With --run-stamp, carve a fresh self-contained run dir
+    # out of the config's outdir (histograms in root/, saved binning in
+    # config/) -- this is how scripts/runtest.sh keeps runs apart without
+    # having to parse the config itself. -o/--outdir still wins if given.
+    run_cfg_dir = None
+    if args.outdir is not None:
+        outdir = args.outdir
+    elif args.run_stamp:
+        base = run_output_base(config, args.config)
+        outdir = os.path.join(base, args.run_stamp, "root")
+        run_cfg_dir = os.path.join(base, args.run_stamp, "config")
+    else:
+        outdir = config["outdir"] or os.getcwd()
     overrides = config["overrides"]
     ignore = set(config["ignore"])
     selection = config["selection"] or {}
@@ -891,7 +926,8 @@ def main(argv=None):
     # Save the binning actually used, as a reusable config.
     save_path = args.save_ranges
     if save_path is None:
-        save_path = os.path.join(outdir, "binning_found.json")
+        save_dir = run_cfg_dir if run_cfg_dir else outdir
+        save_path = os.path.join(save_dir, "binning_found.json")
     if str(save_path).lower() != "none":
         save_path, created = timestamped_path(save_path)
         write_found_config(save_path, found, ignore, default_nbins, created,
