@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 23:31 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-29 at 23:02 UTC
 """
 tuple_dumper.py
 
@@ -38,9 +38,11 @@ Usage:
 If --input1/--input2 are omitted they fall back to $THENEWESFILE and
 $THENEWCCFILE.  --config points at a JSON file that overrides the automatic
 range/#bins for named leaves (e.g. to clip -99999 sentinel values once you
-have seen them in the PDFs) and can list leaves to ignore entirely; see
-config/dune_escc.json and config/minerva.json. Its optional "outdir" sets the
-default output directory; an explicit -o/--outdir takes precedence.
+have seen them in the PDFs) and can list leaves -- or whole trees -- to ignore
+entirely; see config/dune_escc.json and config/minerva.json. An "ignore" entry
+is a leaf key ("<tree>:<leaf>" or bare "<leaf>") or a whole tree (its name, or
+"<tree>:*"); python/find_empty.py suggests leaves to add. Its optional "outdir"
+sets the default output directory; an explicit -o/--outdir takes precedence.
 
 The config may also carry a "selection" map of per-tree, entry-level cuts:
 
@@ -588,6 +590,21 @@ def is_ignored(ignore, tree_path, short_name, col):
     return any(key in ignore for key in _leaf_keys(tree_path, short_name, col))
 
 
+def tree_ignored(ignore, tree_path, short_name):
+    """
+    True if a WHOLE tree should be skipped (not scanned, not histogrammed).
+    In the config "ignore" list a tree is named either bare -- its short name
+    ("MasterAnaDev") or full path -- or with an explicit all-leaves wildcard
+    ("MasterAnaDev:*" or "<full/tree/path>:*"). Use this when a whole tree is
+    uninteresting, instead of listing its leaves one by one.
+    """
+    if not ignore:
+        return False
+    return any(key in ignore for key in (
+        tree_path, short_name,
+        "{}:*".format(tree_path), "{}:*".format(short_name)))
+
+
 def open_file(path):
     f = ROOT.TFile.Open(path)
     if not f or f.IsZombie():
@@ -936,6 +953,10 @@ def main(argv=None):
         file_list, stem = resolve_inputs(spec)
         f0 = open_file(file_list[0])         # structure/schema from first file
         trees = find_trees(f0)
+        # Drop whole trees named in the config "ignore" list before anything
+        # reads them (so they cost nothing).
+        dropped_trees = [s for tp, s in trees if tree_ignored(ignore, tp, s)]
+        trees = [(tp, s) for tp, s in trees if not tree_ignored(ignore, tp, s)]
         ref_branches = {}                    # tree_path -> set(branch names)
         for tp, _short in trees:
             t0 = f0.Get(tp)
@@ -984,6 +1005,8 @@ def main(argv=None):
                 label, len(good_files), "" if len(good_files) == 1 else "s"))
         for tp, _short in trees:
             print("  tree : {}".format(tp))
+        for s in dropped_trees:
+            print("  tree : {}  (ignored)".format(s))
 
     # ---- Pass 1: shared binning from combined min/max across both files ----
     print("\nPass 1/2: scanning ranges ...")

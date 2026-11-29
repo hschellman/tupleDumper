@@ -1,4 +1,4 @@
-<!-- modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 23:40 UTC -->
+<!-- modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-29 at 23:02 UTC -->
 # tupleDumper
 
 Histogram every scalar float/integer leaf of every tree ("tuple") in two
@@ -23,6 +23,7 @@ overlay.
 | `setup.sh` | Activates the `cltest` conda env and exports `THENEWESFILE` / `THENEWCCFILE`. **Edit the dir paths first.** `source` it **once per session**. |
 | `python/tuple_dumper.py` | Reads the two inputs, writes one `<label>_<tree>.root` per input per tree, each holding one histogram per scalar numeric leaf. |
 | `python/overlay.py` | Pairs the `es_*`/`cc_*` outputs and writes, per tree, `<tree>_overlay.pdf` (KS-testable pairs only) and `<tree>_overlay_all.pdf` (every shared pair), the two samples overlaid. |
+| `python/find_empty.py` | Scans the same output pairs and prints the `<tree>:<leaf>` keys of leaves that are **all-zero in one sample** (empty, or every entry at 0), ready to paste into a config `ignore` list so the next run skips them. Read-only. |
 | `config/dune_escc.json`, `config/dune_ccbkg.json`, `config/minerva.json` | Per-leaf range/bin overrides + `ignore` lists for the samples (e.g. to clip `-99999` sentinels); DUNE configs also set a default output directory. |
 | `scripts/run_escc_test.sh` | Dumps **and** draws the DUNE ES vs CC files into a fresh timestamped run dir `test/escc/<UTC>/{root,pdf,config}`. |
 | `scripts/run_minerva_tests.sh` | Same for the MINERvA list files → `test/minerva/<UTC>/{root,pdf,config}`. |
@@ -152,6 +153,36 @@ or a third one — to apply those ranges verbatim.
 
 Each run writes **two** PDFs per tree: `<tree>_overlay.pdf` holds only the pairs the KS test can run on (both samples non-empty), to keep long reports readable, and `<tree>_overlay_all.pdf` holds every shared pair including the ones where one sample is empty (no KS). The histograms always stay in the `.root` files; this only decides which PDF they land in.
 
+## `find_empty.py` — suggest leaves to `ignore`
+
+Many leaves are filled in only one of the two samples (e.g. MC-only truth /
+systematic branches), so one histogram ends up all-zero and the overlay is
+uninformative. `find_empty.py` scans the output pairs and prints those leaves
+as `<tree>:<leaf>` keys for the config `ignore` list, so the **next** run skips
+them (no ranging, no filling — less work). It only reads; it never edits a
+config.
+
+```bash
+# whole run directory (labels auto-detected), keys to stdout, detail to stderr:
+python python/find_empty.py --indir test/minerva5A/<stamp>/root
+# or name one file (its partner is found automatically) and save a JSON fragment:
+python python/find_empty.py .../root/data_MasterAnaDev.root --json suggested_ignore.json
+```
+
+| Option | Meaning |
+|--------|---------|
+| `roots…` | Specific `.root` file(s) to scan (either sample; the partner is found in the same dir). If none given, `--indir` is scanned. |
+| `--indir` | Directory of `*_<tree>.root` files (used when no files are named). |
+| `--label1`, `--label2` | Sample prefixes to pair. Default: the config's, else **auto-detected** from the filenames (so `mc`/`data` or `es`/`cc` just work with no flags). |
+| `-c`, `--config` | Supplies `label1`/`label2`, the `--run-stamp` base, and an existing `ignore` list whose leaves are **skipped** (not re-suggested). |
+| `--run-stamp S` | Read from `<outdir>/S/root` (the dir `tuple_dumper.py --run-stamp` wrote). |
+| `--zero-tol T` | A leaf is "all-zero" when `|mean| ≤ T` **and** `stddev ≤ T` (default `0.0`, exactly zero). Raise to allow a tiny spread/offset. |
+| `--include-constant` | Also flag single-valued leaves whose constant is **nonzero** (`run`, `detid`, …) — drops the `|mean|` test. |
+| `--json FILE` | Also write the keys as `{"ignore": [...]}` for merging into a config. |
+
+The keys go to **stdout** (ready to paste); the per-leaf detail and the summary
+count go to **stderr**, so `… > keys.txt` captures just the list.
+
 ## Config file format
 
 Configs ship in `config/`: **`dune_escc.json`**, **`dune_ccbkg.json`**, and
@@ -176,6 +207,8 @@ Keys are matched **most-specific first**:
 "triggerAna/mcneutrinos:qsqr"   # exact tree path + leaf
 "mcneutrinos:qsqr"              # tree short name + leaf
 "qsqr"                          # bare leaf: applies in every tree
+"mcneutrinos:*"                 # (ignore only) a whole tree, by short name
+"mcneutrinos"                   # (ignore only) a whole tree, bare name
 ```
 
 Top-level keys:
@@ -186,7 +219,7 @@ Top-level keys:
 | `nbins` | Default bin count for all float leaves (overrides `-n`); a per-leaf `nbins` still wins. |
 | `floor` | Per-leaf lower cut (same as `--floor`): for each leaf, drop values `<= floor` before ranging/filling (that leaf's histogram only). `--floor` on the command line overrides this. |
 | `ceiling` | Per-leaf upper cut (same as `--ceiling`): for each leaf, drop values `>= ceiling`. Defaults to `1e12` when unset; MINERvA configs set a lower value (e.g. `1e5`–`1e6`). A single leaf can override it in `overrides` (below). `--ceiling` on the command line overrides the global value. |
-| `ignore` | List of leaf keys (any of the three forms above) to skip entirely — not ranged, not histogrammed. |
+| `ignore` | List of things to skip entirely — not ranged, not histogrammed. Each entry is a **leaf** key (any of the three forms above) or a **whole tree**: its name (`"Meta"`) / full path, or the all-leaves wildcard `"MasterAnaDev:*"`. `find_empty.py` can suggest the leaf keys. |
 | `overrides` | Map of leaf key → per-leaf settings (below). |
 
 Per-leaf `overrides` fields:
