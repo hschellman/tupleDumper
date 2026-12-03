@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-28 at 03:28 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-03 at 00:04 UTC
 #
 # runtest.sh -- GENERIC config-driven dump + overlay. One script for any test
 # (DUNE escc, DUNE ccbkg, MINERvA, ...).
@@ -7,12 +7,13 @@
 # This script deliberately does NOT parse the config itself. It just hands the
 # --config straight to python/tuple_dumper.py and python/overlay.py and lets
 # THEM read the inputs/labels/outdir and create whatever directory structure is
-# missing. The only thing it adds is a fresh per-run timestamp (--run-stamp),
-# so each run lands in its own self-contained directory:
+# missing. The only thing it adds is a fresh per-run stamp (--run-stamp), named
+# <config-basename>_<UTC>, so each run lands in its own self-contained directory
+# and runs for different configs stay visibly apart:
 #
-#     <config outdir>/<UTC stamp>/root    histograms (tuple_dumper.py)
-#     <config outdir>/<UTC stamp>/config  the binning actually used
-#     <config outdir>/<UTC stamp>/pdf     overlay PDFs (overlay.py)
+#     <config outdir>/<config>_<UTC>/root    histograms (tuple_dumper.py)
+#     <config outdir>/<config>_<UTC>/config  the binning actually used
+#     <config outdir>/<config>_<UTC>/pdf     overlay PDFs (overlay.py)
 #
 # Defaults (limit, processors, autoscale, ...) live in the python code, not
 # here: any option you do not pass is simply left off, so tuple_dumper.py /
@@ -153,9 +154,13 @@ fi
 # (the python tools create the run directory under it).
 cd "$PROJECT"
 
-# One timestamp for this run; both python steps share it via --run-stamp so
+# One run-stamp for this run; both python steps share it via --run-stamp so
 # they write into (and read from) the same fresh <outdir>/<stamp>/ directory.
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+# The stamp is <config-basename>_<UTC>, so runs for different configs stay
+# visibly apart in a shared outdir (e.g. minerva_p6_5A_ignore_20261203T000405Z).
+CFG_BASE="$(basename "$CONFIG")"
+CFG_BASE="${CFG_BASE%.*}"          # drop the .json / .jsonc extension
+STAMP="${CFG_BASE}_$(date -u +%Y%m%dT%H%M%SZ)"
 
 echo "=============================================================="
 echo " tupleDumper runtest"

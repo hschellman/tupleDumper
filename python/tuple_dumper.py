@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-29 at 23:02 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-03 at 00:05 UTC
 """
 tuple_dumper.py
 
@@ -10,18 +10,25 @@ write an output ROOT file
 
     <inputname>_<tuplename>.root
 
-holding one histogram per scalar float/integer leaf in that tree.
+holding one histogram per numeric leaf in that tree.
 
 Key feature: for any (tree, leaf) that appears in BOTH input files the
 histogram binning (range + number of bins) is identical in the two output
 files, so the two can be overlaid directly.
 
 Scalar floating-point and integer leaves are histogrammed numerically.
+Numeric ARRAY leaves -- a C-array / RVec / vector of floats or ints, e.g.
+MINERvA's EnergyPointsE or MasterAnaDev_BlobNClusters -- are histogrammed by
+flattening ALL their elements (across every entry) into one 1-D histogram; the
+per-leaf floor/ceiling sentinel window is applied element by element. This is
+on by default; turn it off with --omit_arrays (or "omit_arrays" in the config,
+which overrides the flag). Note this is independent of the "_sz" size counters:
+those are separate scalar leaves, dropped only by --omit_sz.
 Scalar std::string leaves (generator_name, process, ...) are histogrammed as
 categorical: one labeled bin per distinct value, with the bin set shared
 across both inputs so the two overlay directly (the string values are read
-into memory, so cap huge trees with --limit). Arrays (RVec/vector) and other
-structures are still skipped.
+into memory, so cap huge trees with --limit). String arrays (RVec<string>) and
+other structures are still skipped.
 
 Implementation uses ROOT's RDataFrame so that, no matter how many leaves a
 tree has, each tree is read at most twice: once to find the shared min/max
@@ -75,6 +82,8 @@ Other options:
     --autoscaleY N  Y, the number of stddevs kept on each trimmed side
                     (default 5); 0 disables autoscaling. Also a config key.
     --omit_sz       skip array-size counter leaves (names ending in _sz)
+    --omit_arrays   skip numeric array (RVec) leaves (default: histogram them
+                    by flattening elements); a config "omit_arrays" overrides it
     --processors N  1 = single process (default; best for spinning disk),
                     2 = run the two inputs in separate processes (true
                     parallelism, no GIL); values >2 are capped to 2.
@@ -104,6 +113,38 @@ ROOT.gErrorIgnoreLevel = ROOT.kWarning
 # "Replacing existing TH1" name clashes (the same leaf name recurs across the
 # two inputs and their trees).
 ROOT.TH1.AddDirectory(False)
+
+# Element-wise sentinel window for ARRAY (RVec) leaves. A C-array leaf whose
+# size-counter is garbage on some entry is read by RDataFrame as an RVec *view*
+# with an absurd length; the first op that materializes it (e.g. the old
+# col[(col>lo)&&(col<hi)] mask) then tries to allocate ~2^64 elements and aborts
+# ("RVec unable to grow"). This helper does the window in one safe pass and
+# treats an insanely long entry as empty, so one corrupt branch cannot crash the
+# whole run. Declared once here (so each spawned worker process gets it too).
+ROOT.gInterpreter.Declare(r'''
+#ifndef TDUMP_WINDOW_DECLARED
+#define TDUMP_WINDOW_DECLARED
+#include "ROOT/RVec.hxx"
+#include <cstddef>
+namespace tdump {
+template <typename T>
+ROOT::VecOps::RVec<T> window(const ROOT::VecOps::RVec<T> &v,
+                             double lo, double hi, bool useLo, bool useHi) {
+  ROOT::VecOps::RVec<T> out;
+  const std::size_t n = v.size();
+  if (n > 100000000ULL) return out;   // garbage size counter -> drop this entry
+  out.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    const double x = static_cast<double>(v[i]);
+    if (useLo && !(x > lo)) continue;
+    if (useHi && !(x < hi)) continue;
+    out.push_back(v[i]);
+  }
+  return out;
+}
+}  // namespace tdump
+#endif
+''')
 
 
 # RDataFrame column type strings (GetColumnType) we are willing to histogram.
@@ -254,18 +295,43 @@ def tree_tokens(trees):
     return tokens
 
 
+# RVec/vector wrappers RDataFrame reports for a C-array or collection leaf.
+_VEC_PREFIXES = ("ROOT::VecOps::RVec<", "ROOT::RVec<", "RVec<",
+                 "std::vector<", "vector<")
+
+
+def array_element_type(tname):
+    """
+    If `tname` is an RVec/vector column type (what RDataFrame reports for a
+    C-array leaf like `EnergyPointsE[EnergyPointsE_sz]` -> RVec<Double_t>),
+    return the element type name; otherwise None.
+    """
+    for pre in _VEC_PREFIXES:
+        if tname.startswith(pre) and tname.endswith(">"):
+            return tname[len(pre):-1].strip()
+    return None
+
+
 def numeric_columns(df):
     """
-    Return [(colname, type_name, is_integer)] for scalar numeric columns of
-    an RDataFrame, skipping strings, arrays (RVec/vector) and other types.
+    Return [(colname, type_name, is_integer, is_array)] for the numeric columns
+    of an RDataFrame worth histogramming.  This includes BOTH scalar numeric
+    leaves (is_array=False) and numeric ARRAY leaves -- RVec/vector of a numeric
+    element type (is_array=True), e.g. MINERvA's EnergyPointsE or
+    MasterAnaDev_BlobNClusters.  An array leaf is histogrammed by flattening all
+    its elements across entries into one 1-D histogram.  String leaves, string
+    arrays and other structures are skipped.
     """
     out = []
     for col in df.GetColumnNames():
         col = str(col)
         tname = df.GetColumnType(col)
-        if tname not in NUMERIC_TYPES:
-            continue              # skips string, RVec<...>, vector<...>, etc.
-        out.append((col, tname, tname in INT_TYPES))
+        if tname in NUMERIC_TYPES:
+            out.append((col, tname, tname in INT_TYPES, False))
+            continue
+        elem = array_element_type(tname)
+        if elem in NUMERIC_TYPES:
+            out.append((col, tname, elem in INT_TYPES, True))
     return out
 
 
@@ -412,7 +478,7 @@ def load_config(path):
              "ceiling": None,
              "outdir": None, "input1": None, "input2": None,
              "label1": None, "label2": None, "selection": {},
-             "autoscaleY": None}
+             "autoscaleY": None, "omit_arrays": None}
     if not path:
         return empty
     if not os.path.isfile(path):
@@ -458,6 +524,36 @@ def floored(df, col, floor, ceiling=None):
     if not cuts:
         return df
     return df.Filter(" && ".join(cuts))
+
+
+def windowed_column(df, col, is_array, floor, ceiling):
+    """
+    Apply the per-leaf (floor, ceiling) sentinel window to `col` and return
+    (node, use_col) -- the RDataFrame node to range/fill from and the column
+    name to read.
+
+    Scalar leaf: this is just floored() -- the whole ENTRY is dropped from this
+    leaf's histogram when the value is out of window, and use_col == col.
+
+    Array (RVec) leaf: an entry-level Filter cannot reduce an RVec to a bool, so
+    instead a new column `__win_<col>` is Defined as the ELEMENTS of `col` that
+    fall in the window, via the guarded tdump::window() helper (which also drops
+    any entry whose array length is absurd -- a corrupt size counter -- rather
+    than aborting).  Ranging and filling then flatten the surviving elements.
+    With no cut on either side the original column is used unchanged.
+    """
+    if not is_array:
+        return floored(df, col, floor, ceiling), col
+    use_lo = floor is not None
+    use_hi = ceiling is not None
+    if not use_lo and not use_hi:
+        return df, col
+    lo = repr(float(floor)) if use_lo else "0.0"
+    hi = repr(float(ceiling)) if use_hi else "0.0"
+    use = "__win_" + col
+    expr = "tdump::window({}, {}, {}, {}, {})".format(
+        col, lo, hi, "true" if use_lo else "false", "true" if use_hi else "false")
+    return df.Define(use, expr), use
 
 
 def combine_stats(parts):
@@ -626,14 +722,16 @@ def build_dataframe(tree_path, files, limit):
     return df
 
 
-def scan_input(info, limit, ignore, floor, ceiling, omit_sz, autoscale,
-               selection, overrides):
+def scan_input(info, limit, ignore, floor, ceiling, omit_sz, omit_arrays,
+               autoscale, selection, overrides):
     """
     Pass 1 for ONE input: scan every tree and return (num, strc) where
         num[tree_path][col]  = (lo, hi, is_integer, stat_or_None)
         strc[tree_path][col] = Counter of the string leaf's values
-    `stat` is (n, mean, stddev) when --autoscale is on, else None.  No shared
-    state is touched, so this is safe to run concurrently for the two inputs.
+    `stat` is (n, mean, stddev) when --autoscale is on, else None.  For array
+    (RVec) leaves the range and stats are over all ELEMENTS (flattened across
+    entries), after the element-wise sentinel window.  No shared state is
+    touched, so this is safe to run concurrently for the two inputs.
     """
     num, strc = {}, {}
     for tree_path, short in info["trees"]:
@@ -642,11 +740,13 @@ def scan_input(info, limit, ignore, floor, ceiling, omit_sz, autoscale,
         if sel:
             df = df.Filter(sel)       # entry-level cut: drops whole entries
         cols = numeric_columns(df)
-        # Drop leaves named in the config's "ignore" list, and (with --omit_sz)
-        # any array-size counter leaf ending in "_sz".
+        # Drop leaves named in the config's "ignore" list, (with --omit_sz) any
+        # array-size counter leaf ending in "_sz", and (with --omit_arrays) the
+        # numeric array leaves themselves.
         kept = [c for c in cols
                 if not is_ignored(ignore, tree_path, short, c[0])
-                and not (omit_sz and c[0].endswith("_sz"))]
+                and not (omit_sz and c[0].endswith("_sz"))
+                and not (omit_arrays and c[3])]
         # String (categorical) leaves: honor "ignore", but the numeric-only
         # --floor cut and --omit_sz rule do not apply to them.
         scols = [c for c in string_columns(df)
@@ -655,15 +755,23 @@ def scan_input(info, limit, ignore, floor, ceiling, omit_sz, autoscale,
         if not kept and not scols:
             continue
         booked = []
-        for col, _tname, is_int in kept:
+        for col, _tname, is_int, is_arr in kept:
             lf, cl = leaf_cut(resolve_override(overrides, tree_path, short, col),
                               floor, ceiling)
-            node = floored(df, col, lf, cl)
+            node, use = windowed_column(df, col, is_arr, lf, cl)
             if autoscale:
-                booked.append((col, is_int, node.Min(col), node.Max(col),
-                               node.Count(), node.Mean(col), node.StdDev(col)))
+                # Element count for arrays (Count() is entries, not elements),
+                # so the pooled autoscale stats weight the two inputs correctly.
+                if is_arr:
+                    cnt = node.Define("__len_" + col,
+                                      "(int){}.size()".format(use)
+                                      ).Sum("__len_" + col)
+                else:
+                    cnt = node.Count()
+                booked.append((col, is_int, node.Min(use), node.Max(use),
+                               cnt, node.Mean(use), node.StdDev(use)))
             else:
-                booked.append((col, is_int, node.Min(col), node.Max(col),
+                booked.append((col, is_int, node.Min(use), node.Max(use),
                                None, None, None))
         # Count each string leaf's values in the SAME event loop (Take is lazy;
         # it triggers together with the numeric actions when first accessed).
@@ -671,7 +779,7 @@ def scan_input(info, limit, ignore, floor, ceiling, omit_sz, autoscale,
         nt = num.setdefault(tree_path, {})
         for col, is_int, rmin, rmax, cnt, cmean, cstd in booked:
             lo, hi = rmin.GetValue(), rmax.GetValue()
-            # After the floor cut a leaf may have no surviving entries;
+            # After the sentinel cut a leaf may have no surviving values;
             # RDataFrame then yields lo > hi -- skip it (no histogram).
             if not (lo <= hi):
                 continue
@@ -710,6 +818,10 @@ def fill_input(info, binning, limit, floor, ceiling, outdir, selection,
         # The two inputs may not have the same leaves (e.g. MC-only truth/weight
         # branches): only fill columns present in THIS tree.
         have = {str(c) for c in df.GetColumnNames()}
+        # Which present columns are numeric arrays (RVec) -> fill by flattening
+        # their elements, with the element-wise sentinel window (same as pass 1).
+        is_array_col = {col: bool(array_element_type(df.GetColumnType(col)))
+                        for col in have}
         hists = []
         str_hists = []
         file_str_counts = info.get("str_counts", {}).get(tree_path, {})
@@ -742,8 +854,9 @@ def fill_input(info, binning, limit, floor, ceiling, outdir, selection,
                 model = ROOT.RDF.TH1DModel(title[0], title[1], nb, xlo, xhi)
             lf, cl = leaf_cut(resolve_override(overrides, tree_path, short, col),
                               floor, ceiling)
-            node = floored(df, col, lf, cl)
-            hists.append((col, node.Histo1D(model, col)))
+            node, use = windowed_column(df, col, is_array_col.get(col, False),
+                                        lf, cl)
+            hists.append((col, node.Histo1D(model, use)))
 
         out_name = "{}_{}.root".format(info["label"], info["tokens"][tree_path])
         out_path = os.path.join(outdir, out_name)
@@ -848,6 +961,12 @@ def main(argv=None):
     parser.add_argument("--omit_sz", action="store_true",
                         help="skip leaves whose name ends in '_sz' (array-size "
                              "counters)")
+    parser.add_argument("--omit_arrays", action="store_true",
+                        help="skip numeric ARRAY (RVec) leaves. By default each "
+                             "array leaf (e.g. MasterAnaDev_BlobNClusters) is "
+                             "histogrammed by flattening all its elements. A "
+                             "config \"omit_arrays\": true/false OVERRIDES this "
+                             "flag.")
     parser.add_argument("--run-stamp", dest="run_stamp", default=None,
                         help="put this run under a fresh subdirectory "
                              "<outdir>/RUN_STAMP/ (root/ holds the histograms, "
@@ -882,6 +1001,13 @@ def main(argv=None):
     ceiling = args.ceiling if args.ceiling is not None else config["ceiling"]
     if ceiling is None:
         ceiling = 1e12
+    # Array leaves are histogrammed by default; --omit_arrays turns them off,
+    # but a config "omit_arrays" (true/false) OVERRIDES the command line.
+    omit_arrays = (config["omit_arrays"] if config["omit_arrays"] is not None
+                   else args.omit_arrays)
+    print("Array leaves: {}".format(
+        "omitted" if omit_arrays
+        else "histogrammed (flatten elements)"))
     if args.config:
         print("Loaded {} leaf override(s) and {} ignore rule(s) from {}".format(
             len(overrides), len(ignore), args.config))
@@ -1014,6 +1140,7 @@ def main(argv=None):
     # partials deterministically so the output never depends on worker ordering.
     scan_fn = partial(scan_input, limit=args.limit, ignore=ignore, floor=floor,
                       ceiling=ceiling, omit_sz=args.omit_sz,
+                      omit_arrays=omit_arrays,
                       autoscale=need_stats, selection=selection,
                       overrides=overrides)
     scanned = run_per_input(scan_fn, per_file, mode, nworkers)

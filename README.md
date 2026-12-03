@@ -125,6 +125,7 @@ python python/overlay.py --indir out --label1=es --label2=cc --norm \
 Auto-ranged axes get 2% padding on each side, **except** that a non-negative data minimum is never padded below zero — the axis just starts at `0` (genuinely negative data is still padded normally).
 | `--autoscale` | Set each leaf's axis to **mean ± 5·stddev** (over both files, clamped to the data range) instead of the full range. Leaves with an explicit `min`/`max` in `--config` are left as configured. Off by default (full range). |
 | `--omit_sz` | Skip leaves whose name ends in `_sz` (array-size counters). |
+| `--omit_arrays` | Skip numeric **array** (`RVec`/`vector`) leaves. By **default** each array leaf (e.g. `MasterAnaDev_BlobNClusters`, `EnergyPointsE`) is histogrammed by flattening **all its elements** across entries into one 1-D histogram, with the per-leaf `--floor`/`--ceiling` window applied element by element. This is independent of `--omit_sz` (the `_sz` counters are separate scalar leaves). A config `"omit_arrays": true`/`false` **overrides** this flag. |
 
 Output files are named `<label>_<treename>.root` (the directory path of a
 nested tree is stripped to just its short name). Shared binning is computed
