@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-03 at 00:05 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 22:05 UTC
 """
 tuple_dumper.py
 
@@ -92,7 +92,6 @@ Run inside the `cltest` conda environment (PyROOT / ROOT 6.40).
 """
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -103,6 +102,8 @@ from array import array
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
+
+import runconfig as rc  # local, ROOT-free CLI/config settings resolver
 
 import ROOT
 
@@ -259,19 +260,6 @@ def find_trees(tfile, directory=None, path=""):
         elif cls.InheritsFrom("TDirectory"):
             out.extend(find_trees(tfile, key.ReadObj(), full))
     return out
-
-
-def short_label(stem, maxlen=60):
-    """
-    A filesystem-friendly label for an input file.  These tpstream names can
-    be ~190 chars, which blows past the 255-byte filename limit once a tree
-    name is appended, so long stems are truncated and tagged with a short
-    hash of the full stem to keep the two inputs distinct.
-    """
-    if len(stem) <= maxlen:
-        return stem
-    tag = hashlib.md5(stem.encode()).hexdigest()[:8]
-    return stem[:maxlen] + "_" + tag
 
 
 def tree_tokens(trees):
@@ -454,26 +442,143 @@ def _strip_jsonc(text):
     return text
 
 
+class _DuplicateKey(Exception):
+    """Raised while checking one JSON object for a repeated key."""
+    def __init__(self, key):
+        super(_DuplicateKey, self).__init__(key)
+        self.key = key
+
+
+def _no_duplicate_keys(pairs):
+    """json object_pairs_hook: reject a key that repeats within one object."""
+    seen = set()
+    for key, _val in pairs:
+        if key in seen:
+            raise _DuplicateKey(key)
+        seen.add(key)
+    return dict(pairs)
+
+
 def parse_jsonc(path):
     """
     Parse a JSON config that may contain comments. Uses commentjson if it is
     installed; otherwise falls back to stripping comments/trailing commas.
+
+    A repeated key within any one JSON object is a FATAL error: JSON silently
+    keeps only the last occurrence, so e.g. two "includeJson" keys would quietly
+    drop every include but the last. To pull in several files, use a list:
+    "includeJson": ["a.json", "b.json"].
     """
     with open(path) as fh:
         text = fh.read()
+    stripped = _strip_jsonc(text)
+    # Duplicate-key check runs on the comment-stripped text, so it applies
+    # whether or not commentjson is installed. If that strict parse fails for
+    # some other reason (a construct only commentjson handles), skip the check
+    # and let the real parse below surface the error.
+    try:
+        json.loads(stripped, object_pairs_hook=_no_duplicate_keys)
+    except _DuplicateKey as dup:
+        sys.exit('ERROR: duplicate key "{}" in {} -- JSON keeps only the last '
+                 'occurrence and silently drops the rest. To include several '
+                 'files, use a list: "includeJson": ["a.json", "b.json"].'
+                 .format(dup.key, path))
+    except ValueError:
+        pass
     try:
         import commentjson
         return commentjson.loads(text)
     except ImportError:
-        return json.loads(_strip_jsonc(text))
+        return json.loads(stripped)
     except Exception:
         # commentjson is present but choked (e.g. a trailing comma); try the
         # built-in stripper before giving up.
-        return json.loads(_strip_jsonc(text))
+        return json.loads(stripped)
+
+
+def _merge_config(base, overlay):
+    """
+    Deep-merge `overlay` onto `base`, returning a new value; `overlay` wins.
+
+    Dicts are merged key by key and recurse (so an included file and the main
+    config can each contribute part of the same "overrides" leaf entry -- e.g.
+    the common file sets a "floor" and the main file adds a "ceiling"). Lists
+    are concatenated with order-preserving de-duplication (so "ignore" lists
+    from several files add up without repeats). Anything else -- a scalar, or a
+    type mismatch between the two sides -- is replaced wholesale by `overlay`.
+    """
+    if isinstance(base, dict) and isinstance(overlay, dict):
+        out = dict(base)
+        for key, val in overlay.items():
+            out[key] = _merge_config(out[key], val) if key in out else val
+        return out
+    if isinstance(base, list) and isinstance(overlay, list):
+        out = list(base)
+        for item in overlay:
+            if item not in out:
+                out.append(item)
+        return out
+    return overlay
+
+
+def _resolve_include_paths(value, base_dir):
+    """
+    Normalise an "includeJson" value (a single path string or a list of them)
+    into a list of filesystem paths. Each entry has ~ and $VARS expanded and,
+    if relative, is resolved against `base_dir` (the directory of the file that
+    named the include), so a config can reference a sibling fragment by bare
+    name regardless of the current working directory.
+    """
+    items = value if isinstance(value, list) else [value]
+    resolved = []
+    for item in items:
+        path = os.path.expanduser(os.path.expandvars(str(item)))
+        if not os.path.isabs(path):
+            path = os.path.join(base_dir, path)
+        resolved.append(path)
+    return resolved
+
+
+def _load_config_raw(path, seen):
+    """
+    Parse one JSON(C) config and fold in any files it names via "includeJson",
+    returning the merged dict (before the top-level defaults are filled in).
+
+    "includeJson" may be a single path or a list; included files are merged in
+    the order listed, then THIS file's own keys are merged on top -- so the
+    file doing the including always wins over what it pulls in, and a later
+    include wins over an earlier one. Includes may themselves include (resolved
+    relative to their own directory); `seen` guards against include cycles.
+    """
+    real = os.path.realpath(path)
+    if real in seen:
+        sys.exit("ERROR: includeJson cycle detected at: {}".format(path))
+    seen.add(real)
+    cfg = parse_jsonc(path)
+    includes = cfg.pop("includeJson", None)
+    merged = {}
+    if includes:
+        base_dir = os.path.dirname(os.path.abspath(path))
+        for inc in _resolve_include_paths(includes, base_dir):
+            if not os.path.isfile(inc):
+                sys.exit("ERROR: includeJson file not found: {} (from {})"
+                         .format(inc, path))
+            merged = _merge_config(merged, _load_config_raw(inc, seen))
+    merged = _merge_config(merged, cfg)
+    seen.discard(real)
+    return merged
 
 
 def load_config(path):
-    """Load the JSON(C) config, or return an empty config."""
+    """
+    Load the JSON(C) config, or return an empty config.
+
+    A config may pull in one or more shared fragments with a top-level
+    "includeJson" key (a path or list of paths), so common overrides/ignore
+    lists can live in one file that several configs share. Included files are
+    merged first and the including file wins on conflicts (see _merge_config
+    and _load_config_raw).
+    """
     empty = {"nbins": None, "overrides": {}, "ignore": [], "floor": None,
              "ceiling": None,
              "outdir": None, "input1": None, "input2": None,
@@ -483,10 +588,51 @@ def load_config(path):
         return empty
     if not os.path.isfile(path):
         sys.exit("ERROR: config file not found: {}".format(path))
-    cfg = parse_jsonc(path)
+    cfg = _load_config_raw(path, set())
     for key, default in empty.items():
         cfg.setdefault(key, default)
     return cfg
+
+
+def _settings_spec():
+    """
+    Declare how each run setting is resolved from its sources (command line,
+    config, environment, default), for runconfig.resolve(). Precedence is the
+    source ORDER -- the first present source wins:
+
+      * floor, ceiling, autoscaleY, input1/2, label1/2 are command-line-first
+        (a flag overrides the config); ceiling falls back to a high 1e12 and
+        autoscaleY to 5 when neither side sets them; the inputs fall back to
+        the legacy THENEWESFILE/THENEWCCFILE environment variables.
+      * nbins and omit_arrays are config-first (a config value overrides the
+        flag), preserving this tool's long-standing behaviour -- hence the
+        reversed source order. nbins uses a truthy test so a config 0 falls
+        through to the -n flag.
+
+    The caller still owns argument parsing; this only maps the parsed args plus
+    the loaded config onto resolved values.
+    """
+    return [
+        rc.Setting("nbins",       [rc.Config("nbins", present=rc.truthy),
+                                   rc.Cli("nbins")]),
+        rc.Setting("floor",       [rc.Cli("floor"), rc.Config("floor")]),
+        rc.Setting("ceiling",     [rc.Cli("ceiling"), rc.Config("ceiling")],
+                                  default=1e12),
+        rc.Setting("omit_arrays", [rc.Config("omit_arrays"),
+                                   rc.Cli("omit_arrays")]),
+        rc.Setting("autoscaleY",  [rc.Cli("autoscaleY"),
+                                   rc.Config("autoscaleY")], default=5),
+        rc.Setting("input1",      [rc.Cli("input1", present=rc.truthy),
+                                   rc.Config("input1", present=rc.truthy),
+                                   rc.Env("THENEWESFILE")]),
+        rc.Setting("input2",      [rc.Cli("input2", present=rc.truthy),
+                                   rc.Config("input2", present=rc.truthy),
+                                   rc.Env("THENEWCCFILE")]),
+        rc.Setting("label1",      [rc.Cli("label1", present=rc.truthy),
+                                   rc.Config("label1", present=rc.truthy)]),
+        rc.Setting("label2",      [rc.Cli("label2", present=rc.truthy),
+                                   rc.Config("label2", present=rc.truthy)]),
+    ]
 
 
 def run_output_base(config, config_path):
@@ -901,11 +1047,9 @@ def main(argv=None):
                         "$VARS and ~ are expanded. (default: config 'input2', "
                         "else $THENEWCCFILE)")
     parser.add_argument("--label1", help="output filename prefix for input1 "
-                        "(default: config 'label1', else a shortened form of "
-                        "its filename)")
+                        "(required: this flag or config 'label1')")
     parser.add_argument("--label2", help="output filename prefix for input2 "
-                        "(default: config 'label2', else a shortened form of "
-                        "its filename)")
+                        "(required: this flag or config 'label2')")
     parser.add_argument("-l", "--limit", type=int, default=50000,
                         help="max entries read per tuple (default 50000; "
                              "0 = all -- slow, the TP trees have 120-180M "
@@ -993,18 +1137,17 @@ def main(argv=None):
     overrides = config["overrides"]
     ignore = set(config["ignore"])
     selection = config["selection"] or {}
-    default_nbins = config["nbins"] if config["nbins"] else args.nbins
-    floor = args.floor if args.floor is not None else config["floor"]
-    # Ceiling: CLI wins, else config, else a high default of 1e12 so run-away
-    # values never stretch the axis even when no config sets one. Per leaf,
-    # exactly like the floor.
-    ceiling = args.ceiling if args.ceiling is not None else config["ceiling"]
-    if ceiling is None:
-        ceiling = 1e12
-    # Array leaves are histogrammed by default; --omit_arrays turns them off,
-    # but a config "omit_arrays" (true/false) OVERRIDES the command line.
-    omit_arrays = (config["omit_arrays"] if config["omit_arrays"] is not None
-                   else args.omit_arrays)
+    # Resolve the settings that can come from the command line, the config, an
+    # env var, or a default (sources and precedence declared in
+    # _settings_spec()). ceiling defaults to a high 1e12 so run-away values
+    # never stretch an axis even with no config; it is a per-leaf drop cut,
+    # exactly like the floor. nbins and omit_arrays stay config-first (a config
+    # value OVERRIDES the flag); the rest are command-line-first.
+    settings = rc.resolve(args, config, _settings_spec())
+    default_nbins = settings.nbins
+    floor = settings.floor
+    ceiling = settings.ceiling
+    omit_arrays = settings.omit_arrays
     print("Array leaves: {}".format(
         "omitted" if omit_arrays
         else "histogrammed (flatten elements)"))
@@ -1018,11 +1161,9 @@ def main(argv=None):
         print("Selection [{}]: keep entries with  {}".format(
             key, selection[key]))
     # autoscaleY is the number of stddevs kept on each trimmed side; 0 disables
-    # autoscaling entirely. A command-line --autoscaleY wins, else the --config
-    # "autoscaleY", else the historical default of 5.
-    nsigma = (args.autoscaleY if args.autoscaleY is not None
-              else config["autoscaleY"] if config["autoscaleY"] is not None
-              else 5)
+    # autoscaling entirely (resolved in _settings_spec(): --autoscaleY, else
+    # the config "autoscaleY", else the historical default of 5).
+    nsigma = settings.autoscaleY
     need_stats = args.autoscale != "off" and nsigma != 0
     if need_stats:
         sides = {"left": "low end", "right": "high end",
@@ -1035,16 +1176,29 @@ def main(argv=None):
         print("Autoscale: off (autoscaleY=0) -- full [min, max] data range.")
 
     # Input files and labels: a command-line flag wins, else the --config
-    # ("input1"/"input2"/"label1"/"label2"), else the legacy env vars.
-    file1 = args.input1 or config["input1"] or os.environ.get("THENEWESFILE")
-    file2 = args.input2 or config["input2"] or os.environ.get("THENEWCCFILE")
+    # ("input1"/"input2"/"label1"/"label2"), else the legacy env vars
+    # THENEWESFILE/THENEWCCFILE (all resolved in _settings_spec()).
+    file1 = settings.input1
+    file2 = settings.input2
     if not file1 or not file2:
         sys.exit("ERROR: need two inputs. Give 'input1'/'input2' in the "
                  "--config file, pass --input1=... --input2=..., or set "
                  "THENEWESFILE and THENEWCCFILE.")
     specs = [file1, file2]
-    labels = [args.label1 or config["label1"],
-              args.label2 or config["label2"]]
+    labels = [settings.label1, settings.label2]
+    if not labels[0] or not labels[1]:
+        sys.exit("ERROR: need both labels. Give 'label1'/'label2' in the "
+                 "--config file, or pass --label1=... --label2=...")
+
+    # Record the config this run actually used -- every "includeJson" expanded
+    # and the resolved command-line settings applied -- as input_config.json in
+    # the run's config area (the --run-stamp config/ dir, else the output dir).
+    # runconfig.dump_config takes the path from here, so it stays independent of
+    # this tool's directory layout.
+    cfg_area = run_cfg_dir if run_cfg_dir else outdir
+    print("Effective config -> {}".format(
+        rc.dump_config(config, os.path.join(cfg_area, "input_config.json"),
+                       settings=settings)))
 
     # Parallelism policy (default: single process -- safe for spinning disk).
     # --processors splits the work across the two inputs, so it is capped to 2.
@@ -1088,7 +1242,7 @@ def main(argv=None):
             t0 = f0.Get(tp)
             ref_branches[tp] = set(b.GetName() for b in t0.GetListOfBranches())
         f0.Close()
-        label = want_label or short_label(stem)
+        label = want_label
 
         # Keep the first file (it defines the schema), preflight the rest.
         good_files = [file_list[0]]

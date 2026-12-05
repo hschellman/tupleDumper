@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 01:18 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 20:59 UTC
 """
 overlay.py
 
@@ -78,6 +78,7 @@ import ROOT
 # Reuse the config helpers from tuple_dumper so override keys behave the same.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tuple_dumper import load_config, run_output_base   # noqa: E402
+import runconfig as rc   # noqa: E402  (local, ROOT-free settings resolver)
 
 ROOT.gROOT.SetBatch(True)
 ROOT.gErrorIgnoreLevel = ROOT.kWarning
@@ -592,10 +593,10 @@ def main(argv=None):
                              "objects are reported and skipped.")
     parser.add_argument("--label1", default=None,
                         help="prefix of the first sample's files "
-                             "(default: config 'label1', else 'es')")
+                             "(required: this flag or config 'label1')")
     parser.add_argument("--label2", default=None,
                         help="prefix of the second sample's files "
-                             "(default: config 'label2', else 'cc')")
+                             "(required: this flag or config 'label2')")
     parser.add_argument("-o", "--outdir",
                         help="directory for the PDFs (default: --indir)")
     parser.add_argument("-c", "--config",
@@ -642,13 +643,25 @@ def main(argv=None):
 
     cfg = load_config(args.config)
     overrides = cfg["overrides"]
-    # Labels: a command-line flag wins, else the config, else the es/cc default.
-    label1 = args.label1 or cfg.get("label1") or "es"
-    label2 = args.label2 or cfg.get("label2") or "cc"
-    # Ratio panel: --ratio/--no-ratio wins; otherwise the config key "ratio"
-    # (true/false); otherwise off. Resolved onto args so process_pair sees it.
-    if args.ratio is None:
-        args.ratio = bool(cfg.get("ratio", False))
+    # Resolve the settings that may come from the command line or the config
+    # (via runconfig): each label is the flag, else the config key -- both are
+    # required, with no built-in default. The ratio panel is --ratio/--no-ratio,
+    # else the config "ratio" key, else off; it is written back onto args so
+    # process_pair sees it.
+    settings = rc.resolve(args, cfg, [
+        rc.Setting("label1", [rc.Cli("label1", present=rc.truthy),
+                              rc.Config("label1", present=rc.truthy)]),
+        rc.Setting("label2", [rc.Cli("label2", present=rc.truthy),
+                              rc.Config("label2", present=rc.truthy)]),
+        rc.Setting("ratio", [rc.Cli("ratio"), rc.Config("ratio")],
+                   default=False, cast=bool),
+    ])
+    label1 = settings.label1
+    label2 = settings.label2
+    if not label1 or not label2:
+        sys.exit("ERROR: need both labels. Give 'label1'/'label2' in the "
+                 "--config file, or pass --label1=... --label2=...")
+    args.ratio = settings.ratio
 
     # Direct two-file mode: --input1/--input2 point straight at the files and
     # the directory/prefix glob is bypassed.

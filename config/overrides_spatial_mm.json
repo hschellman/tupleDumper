@@ -3,6 +3,8 @@
   "_comment": "Shared override fragment for tuple_dumper.py configs, pulled in via a top-level \"includeJson\" key (e.g. \"includeJson\": \"overrides_spatial_mm.json\"). These are spatial-coordinate leaves (x/y/z/u/v, vertices, michel positions, direction cosines) stored in mm in a detector more than 1 m across, so legitimate values run past +/-999 mm; a global \"floor\":-998 (used to veto the -999 sentinel) would wrongly clip them, so each is pinned back to floor:-9999. The including config wins on conflicts and its per-leaf dict deep-merges with the one here, so a config can add a \"ceiling\" (or a tighter floor) to a leaf inline without copying the whole list. Derived from test/dims2.txt, EXCLUDING the vtx module/plane INDEX leaves (MasterAnaDev_vtx_module, MasterAnaDev_vtx_plane): those are small integer indices, not mm coordinates, so they keep the global floor instead.",
 
   "overrides": {
+    "MasterAnaDev:MasterAnaDev_x":{"floor ": 0.0001, "ceiling": 5,"logx": true},
+    "MasterAnaDev:MasterAnaDev_y":{"floor ": 0, "ceiling": 5},
     "MasterAnaDev:FittedMichel_michel_y1": { "floor": -9999 },
     "MasterAnaDev:FittedMichel_michel_y2": { "floor": -9999 },
     "MasterAnaDev:MasterAnaDev_minos_trk_end_y": { "floor": -9999 },
@@ -10,7 +12,6 @@
     "MasterAnaDev:MasterAnaDev_sys_muon_y_shift": { "floor": -9999 },
     "MasterAnaDev:MasterAnaDev_sys_recoil_y_shift": { "floor": -9999 },
     "MasterAnaDev:MasterAnaDev_sys_total_y_shift": { "floor": -9999 },
-    "MasterAnaDev:MasterAnaDev_y": { "floor": -9999 },
     "MasterAnaDev:improved_michel_yvec": { "floor": -9999 },
     "MasterAnaDev:iso_prong_y": { "floor": -9999 },
     "MasterAnaDev:matched_michel_position_y": { "floor": -9999 },
@@ -33,7 +34,6 @@
     "MasterAnaDev:FittedMichel_michel_x2": { "floor": -9999 },
     "MasterAnaDev:MasterAnaDev_minos_trk_end_x": { "floor": -9999 },
     "MasterAnaDev:MasterAnaDev_minos_trk_vtx_x": { "floor": -9999 },
-    "MasterAnaDev:MasterAnaDev_x": { "floor": -9999 },
     "MasterAnaDev:improved_michel_xvec": { "floor": -9999 },
     "MasterAnaDev:iso_prong_x": { "floor": -9999 },
     "MasterAnaDev:matched_michel_position_x": { "floor": -9999 },

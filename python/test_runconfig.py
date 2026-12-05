@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 21:23 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 22:05 UTC
 """
 Unit tests for runconfig.py (the standalone CLI/config settings resolver).
 
@@ -257,6 +257,51 @@ class DumpTests(unittest.TestCase):
         self.assertNotIn("includeJson", loaded)
         self.assertEqual(loaded["floor"], -998)
         self.assertEqual(loaded["ignore"], ["Truth:*", "Meta:x"])
+
+
+class DuplicateKeyTests(unittest.TestCase):
+    """
+    tuple_dumper.parse_jsonc must fatally reject a repeated key in one JSON
+    object (JSON otherwise silently keeps only the last). Skipped when
+    tuple_dumper cannot be imported (e.g. no ROOT).
+    """
+
+    def setUp(self):
+        try:
+            import tuple_dumper
+            self.td = tuple_dumper
+        except Exception as exc:
+            self.skipTest("tuple_dumper not importable here: {}".format(exc))
+
+    def _write(self, text):
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+        return path
+
+    def test_duplicate_key_is_fatal(self):
+        path = self._write('{\n'
+                           '  "includeJson": "a.json",\n'
+                           '  "includeJson": "b.json"\n'
+                           '}\n')
+        with self.assertRaises(SystemExit) as cm:
+            self.td.parse_jsonc(path)
+        self.assertIn("duplicate key", str(cm.exception))
+        self.assertIn("includeJson", str(cm.exception))
+
+    def test_duplicate_nested_key_is_fatal(self):
+        # a repeat inside a nested object (e.g. overrides) is caught too
+        path = self._write('{ "overrides": { "a": 1, "a": 2 } }\n')
+        with self.assertRaises(SystemExit):
+            self.td.parse_jsonc(path)
+
+    def test_list_include_is_fine(self):
+        path = self._write('{ "includeJson": ["a.json", "b.json"],\n'
+                           '  "floor": -998 }\n')
+        cfg = self.td.parse_jsonc(path)   # must NOT raise
+        self.assertEqual(cfg["includeJson"], ["a.json", "b.json"])
+        self.assertEqual(cfg["floor"], -998)
 
 
 if __name__ == "__main__":
