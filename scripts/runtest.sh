@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-03 at 00:04 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 01:14 UTC
 #
 # runtest.sh -- GENERIC config-driven dump + overlay. One script for any test
 # (DUNE escc, DUNE ccbkg, MINERvA, ...).
@@ -61,7 +61,7 @@ usage() {
 runtest.sh -- generic config-driven histogram dump + overlay.
 
 Usage:
-  scripts/runtest.sh -c CONFIG [-l LIMIT] [-p PROCESSORS] [-a MODE]
+  scripts/runtest.sh -c CONFIG [-l LIMIT] [-p PROCESSORS] [-a MODE] [--ratio]
 
 Options (each takes a short OR long form; defaults live in the python code):
   -c, --config CONFIG        JSON config carrying input1/label1/input2/label2
@@ -71,6 +71,9 @@ Options (each takes a short OR long form; defaults live in the python code):
                              separate processes
   -a, --autoscale MODE       trim axes toward mean +/- 5*stddev:
                              off | left | right | both
+  --ratio, --no-ratio        forwarded to overlay.py: add (or suppress) the
+                             label1/label2 ratio panel under each overlay.
+                             Overrides the config's "ratio" key.
   -h, --help                 show this help and exit
 
 A long option may also be written --opt=value. Any option you omit is left off
@@ -87,6 +90,8 @@ CONFIG=""
 # Optional dump flags are collected only when actually given, so we never
 # impose a default here -- tuple_dumper.py owns the defaults.
 DUMP_OPTS=()
+# Overlay-only flags (forwarded to overlay.py, not the dump step).
+OVERLAY_OPTS=()
 
 # No arguments at all: show usage and stop.
 if [ "$#" -eq 0 ]; then
@@ -108,6 +113,8 @@ while [ "$#" -gt 0 ]; do
         -l|--limit)       need_arg "$1" "${2:-}"; DUMP_OPTS+=(--limit "$2");      shift 2;;
         -p|--processors)  need_arg "$1" "${2:-}"; DUMP_OPTS+=(--processors "$2"); shift 2;;
         -a|--autoscale)   need_arg "$1" "${2:-}"; DUMP_OPTS+=(--autoscale "$2");  shift 2;;
+        --ratio)          OVERLAY_OPTS+=(--ratio);                 shift;;
+        --no-ratio)       OVERLAY_OPTS+=(--no-ratio);              shift;;
         -h|--help)        usage; exit 0;;
         --config=*)       CONFIG="${1#*=}";                        shift;;
         --limit=*)        DUMP_OPTS+=(--limit "${1#*=}");          shift;;
@@ -189,7 +196,8 @@ python "$PROJECT/python/overlay.py" \
     --config "$CONFIG" \
     --run-stamp "$STAMP" \
     --norm \
-    --autoscaleY
+    --autoscaleY \
+    ${OVERLAY_OPTS[@]+"${OVERLAY_OPTS[@]}"}
 
 echo
 echo "Done. Everything for this run is under the config's outdir, in:"

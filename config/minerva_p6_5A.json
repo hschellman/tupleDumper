@@ -1,4 +1,4 @@
-// modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-29 at 23:02 UTC
+// modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 02:58 UTC
 {
   "_comment": "MINERvA MC/Data config for tuple_dumper.py (--config config/minerva.json). Keys are matched most-specific first: 'full/tree/path:leaf', then 'treename:leaf', then bare 'leaf' (applies to that leaf in every tree). 'overrides' fields: 'min' and/or 'max' (axis bounds; outside -> under/overflow, which hides sentinel values), 'nbins', 'logy' (read by overlay.py only), and per-leaf 'floor'/'ceiling' (this leaf's drop-the-entry cut, overriding the global floor/ceiling; null = no cut on that side -- e.g. give a MeV^2 Q^2 leaf a high 'ceiling' while the global one stays low). 'ignore' is a list of things to skip entirely (not ranged, not histogrammed): a leaf (same key forms) or a whole tree (its name 'Meta', or the all-leaves wildcard 'MasterAnaDev:*'). python/find_empty.py suggests leaf keys for leaves that are all-zero in one sample. Edit these to taste after looking at the first set of PDFs.",
   "_help_top_level": "'nbins' sets the default number of bins for all float leaves (overrides the -n flag); per-leaf 'nbins' still wins. 'input1'/'input2' are the two inputs (a .root file or a .txt list; $VARS and ~ are expanded) and 'label1'/'label2' their output-filename prefixes; scripts/runtest.sh reads all four from here. 'selection' maps a tree (full path, short name, or '*') to an entry-level RDataFrame Filter expression; failing entries are dropped for every leaf of that tree, in both the range scan and the fill.",
@@ -18,6 +18,10 @@
   
   "floor":-9999,
   "ceiling":100000,
+
+  // Enable overlay.py's ratio panel (label1/label2) by default;
+  // --ratio / --no-ratio on the command line overrides this.
+  "ratio": true,
     
   "ignore": [
   ],
@@ -31,6 +35,12 @@
     // the bare key fixes both; the Q2_* leaves are MasterAnaDev-only):
     "mc_Q2":                                  { "ceiling": 1e9 },
     "MasterAnaDev:MasterAnaDev_Q2_CCQE":      { "ceiling": 1e9 },
-    "MasterAnaDev:MasterAnaDev_Q2_Inclusive": { "ceiling": 1e9 }
+    "MasterAnaDev:MasterAnaDev_Q2_Inclusive": { "ceiling": 1e9 },
+
+    // Meta:Total_Reco_Entries is a per-file reco-entry COUNT; in MC it runs
+    // ~1.7e5 (above the global 1e5 ceiling) so every MC entry is cut and the
+    // overlay looks empty in MC. Raise the ceiling to ~10x the observed MC
+    // max for headroom across the (larger) playlists.
+    "Meta:Total_Reco_Entries":                { "ceiling": 2e6 }
   }
 }

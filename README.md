@@ -151,6 +151,7 @@ or a third one — to apply those ranges verbatim.
 | `--config FILE` | Reads `logy` / `logx` per leaf from the same config file. |
 | `--grid-threshold N` | Tuples with more than `N` histograms (default 100) are packed 4-per-page in a 2×2 landscape grid; smaller ones stay one-per-page. |
 | `--autoscaleY` | Auto log-Y per plot when one bin is > 5× every other bin (so a spike doesn't bury the structure). Still honors `logy` from the config. |
+| `--ratio` / `--no-ratio` | Add a panel under each overlay (¼ its height, sharing the x-axis) showing the bin-by-bin ratio `label1`/`label2` (i.e. `input1`/`input2`) of the curves as drawn. The ratio y-axis auto-ranges, with a dashed reference line at 1. With `--norm` the ratio sits around 1. Built from plain `TPad` primitives (not ROOT's `TRatioPlot`), so it also appears in the `--macros` `.C` files. Can also be set in the config with a top-level `"ratio": true`; `--ratio`/`--no-ratio` overrides the config. |
 
 Each run writes **two** PDFs per tree: `<tree>_overlay.pdf` holds only the pairs the KS test can run on (both samples non-empty), to keep long reports readable, and `<tree>_overlay_all.pdf` holds every shared pair including the ones where one sample is empty (no KS). The histograms always stay in the `.root` files; this only decides which PDF they land in.
 

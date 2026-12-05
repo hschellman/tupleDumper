@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-02 at 23:35 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 01:18 UTC
 """
 overlay.py
 
@@ -45,12 +45,21 @@ In either mode, a histogram present in both files but with incompatible binning
 (different number of bins or different bin edges) is reported with an ERROR line
 and skipped, so the rest of the comparison still runs.
 
+With --ratio, a panel is added under each overlay (1/4 its height, sharing the
+x-axis) showing the bin-by-bin ratio label1/label2 (i.e. input1/input2) of the
+drawn curves; the ratio y-axis auto-ranges, with a dashed reference line at 1.
+It applies to both the PDFs and the --macros .C files (plain TPad primitives are
+used rather than ROOT's TRatioPlot so the .C files reproduce the ratio too).
+It can also be turned on from the config with a top-level "ratio": true (like
+"label1"/"label2"); the command line --ratio/--no-ratio overrides the config.
+
 Usage:
     python overlay.py --indir out
     python overlay.py --indir out --label1=es --label2=cc --norm
     python overlay.py --indir out --config ranges.json -o out/pdfs
     python overlay.py --input1 a.root --label1 old --input2 b.root --label2 new
     python overlay.py --input1 a.root --input2 b.root --macros   # + .C per hist
+    python overlay.py --input1 a.root --input2 b.root --ratio     # + ratio panel
 
 With --macros, one editable ROOT .C macro per histogram is also written to
 <outdir>/macros/ (<token>_<leaf>.C); each recreates that single overlay and can
@@ -199,12 +208,43 @@ def compatible_binning(h1, h2):
     return True
 
 
-def draw_pair(h1, h2, label1, label2, logy, norm, logx=False):
+def draw_pair(h1, h2, label1, label2, logy, norm, logx=False, ratio=False):
     """
     Draw two histograms overlaid on the CURRENT pad (ROOT.gPad), so this works
     both for a full-page canvas and for one pad of a 2x2 grid.
+
+    With ratio=True a panel is added UNDER the overlay, sharing its x-axis,
+    showing the bin-by-bin ratio label1/label2 (i.e. input1/input2) of the
+    curves as drawn.  The ratio panel is 1/4 the height of the main plot and its
+    y-axis auto-ranges to the ratio values, with a dashed reference line at 1.
+    When --norm is in effect the ratio uses the displayed (scaled) curves, so it
+    sits around 1.  Plain TPad/TH1/TLine primitives are used (rather than ROOT's
+    TRatioPlot) so the same drawing also serialises into the --macros .C files.
     """
-    pad = ROOT.gPad
+    outer = ROOT.gPad
+
+    # Optional ratio layout: split the current pad into a tall main pad (top
+    # 4/5) and a short ratio pad (bottom 1/5, so the ratio is 1/4 the height of
+    # the main plot), sharing the x-axis.
+    p_main = p_ratio = None
+    if ratio:
+        draw_pair._seq += 1
+        base = "{}_{}".format(outer.GetName(), draw_pair._seq)
+        p_main = ROOT.TPad(base + "_main", "", 0.0, 0.2, 1.0, 1.0)
+        p_ratio = ROOT.TPad(base + "_rat", "", 0.0, 0.0, 1.0, 0.2)
+        p_main.SetBottomMargin(0.0)        # butt the two pads together (no gap)
+        p_ratio.SetTopMargin(0.0)
+        p_ratio.SetBottomMargin(0.32)      # room for the x title/labels
+        for p in (p_main, p_ratio):
+            p.SetLeftMargin(outer.GetLeftMargin() or 0.1)
+            p.SetRightMargin(outer.GetRightMargin() or 0.1)
+            p.SetTicks(1, 1)
+        outer.cd()
+        p_main.Draw()
+        p_ratio.Draw()
+        p_main.cd()
+
+    pad = ROOT.gPad     # the pad the overlay itself is drawn on (main pad)
     # Shape-based Kolmogorov-Smirnov probability: compare the two (shared-
     # binning) histograms after scaling each to unit area, so the test is about
     # SHAPE only. (ROOT's KS p-value is already normalization-independent; the
@@ -222,6 +262,7 @@ def draw_pair(h1, h2, label1, label2, logy, norm, logx=False):
     h1 = h1.Clone(h1.GetName() + "_1")
     h2 = h2.Clone(h2.GetName() + "_2")
     n1, n2 = h1.GetEntries(), h2.GetEntries()
+    xtitle = h1.GetXaxis().GetTitle()     # moved to the ratio pad when ratio=True
 
     if norm:
         # Leave label1 at its own (real) counts and scale label2 to the same
@@ -251,21 +292,31 @@ def draw_pair(h1, h2, label1, label2, logy, norm, logx=False):
 
     # Log x-axis. ROOT needs a positive axis range, so if the binning starts
     # at <= 0 we restrict the drawn range to the first positive bin edge.
+    # x_lo/x_hi capture the drawn range so the ratio pad below can match it.
+    ax = h1.GetXaxis()
+    x_lo, x_hi = ax.GetXmin(), ax.GetXmax()
+    x_restricted = False
     if logx:
-        ax = h1.GetXaxis()
-        xlo, xhi = ax.GetXmin(), ax.GetXmax()
-        if xlo <= 0:
+        if x_lo <= 0:
             first_pos = None
             for b in range(1, ax.GetNbins() + 1):
                 edge = ax.GetBinLowEdge(b)
                 if edge > 0:
                     first_pos = edge
                     break
-            if first_pos is not None and first_pos < xhi:
-                ax.SetRangeUser(first_pos, xhi)
+            if first_pos is not None and first_pos < x_hi:
+                ax.SetRangeUser(first_pos, x_hi)
+                x_lo = first_pos
+                x_restricted = True
         pad.SetLogx(True)
     else:
         pad.SetLogx(False)
+
+    # With a ratio pad below, the main plot's x labels/title are hidden (the
+    # ratio pad carries them) so the two panels read as one shared axis.
+    if ratio:
+        ax.SetLabelSize(0.0)
+        ax.SetTitleSize(0.0)
 
     h1.Draw("HIST")
     h2.Draw("HIST SAME")
@@ -287,8 +338,70 @@ def draw_pair(h1, h2, label1, label2, logy, norm, logx=False):
         ks_text.DrawLatex(0.68, 0.76, "KS-shape prob = {:.3g}".format(ks))
 
     pad.Update()
+
+    # --- ratio panel (label1/label2) under the main plot ------------------
+    ratio_keep = ()
+    if ratio:
+        p_ratio.cd()
+        if logx:
+            p_ratio.SetLogx(True)
+        rh = h1.Clone(h1.GetName() + "_ratio")
+        rh.SetDirectory(0)
+        rh.Divide(h2)                     # bin-by-bin h1/h2 of the drawn curves
+        rh.SetTitle("")
+        rh.SetStats(0)
+        rh.SetLineColor(ROOT.kBlack)
+        rh.SetLineWidth(1)                # thin error bars (the clone inherited 2)
+        rh.SetMarkerColor(ROOT.kBlack)
+        rh.SetMarkerStyle(20)
+        rh.SetMarkerSize(0.7)
+
+        # Auto-range the y-axis to the defined ratio bins (both inputs non-zero
+        # there, so the ratio is meaningful), with a small margin.
+        ys = [rh.GetBinContent(b) for b in range(1, rh.GetNbinsX() + 1)
+              if h1.GetBinContent(b) != 0 and h2.GetBinContent(b) != 0]
+        if ys:
+            lo, hi = min(ys), max(ys)
+            if hi <= lo:
+                lo, hi = lo - 0.5, hi + 0.5
+            span = hi - lo
+            # Asymmetric margin: extra headroom on top so the ratio's highest
+            # y-label clears the seam with the main pad (they now butt together).
+            rh.SetMinimum(lo - 0.12 * span)
+            rh.SetMaximum(hi + 0.30 * span)
+        else:
+            rh.SetMinimum(0.0)
+            rh.SetMaximum(2.0)
+
+        # Enlarge axis text: the ratio pad is ~1/4 the height, so sizes (pad-
+        # relative) are scaled up to read the same as the main plot's.
+        rax, ray = rh.GetXaxis(), rh.GetYaxis()
+        rax.SetTitle(xtitle)
+        rax.SetTitleSize(0.16)
+        rax.SetLabelSize(0.12)
+        rax.SetTitleOffset(0.95)
+        ray.SetTitle("{}/{}".format(label1, label2))
+        ray.SetTitleSize(0.14)
+        ray.SetLabelSize(0.11)
+        ray.SetTitleOffset(0.33)
+        ray.SetNdivisions(505)
+        if x_restricted:
+            rax.SetRangeUser(x_lo, x_hi)
+
+        rh.Draw("EP")
+        line = ROOT.TLine(x_lo, 1.0, x_hi, 1.0)   # reference at ratio = 1
+        line.SetLineStyle(2)
+        line.SetLineColor(ROOT.kGray + 2)
+        line.Draw()
+        p_ratio.Update()
+        ratio_keep = (p_main, p_ratio, rh, line)
+        outer.cd()
+
     # keep references alive until the page is printed
-    return (h1, h2, leg, ks_text)
+    return (h1, h2, leg, ks_text) + ratio_keep
+
+
+draw_pair._seq = 0
 
 
 def leaf_logscale(name, token, overrides, h1s, h2s, args):
@@ -331,7 +444,7 @@ def write_macros(names, outdir, token, h1s, h2s, overrides, label1, label2, args
         cname = "c_" + _safe_name("{}_{}".format(token, leaf))
         canvas = ROOT.TCanvas(cname, token, 900, 650)
         keep = draw_pair(h1s[name], h2s[name], label1, label2, logy,  # noqa: F841
-                         args.norm, logx)
+                         args.norm, logx, args.ratio)
         canvas.Update()
         cpath = os.path.join(mdir, "{}_{}.C".format(
             _safe_name(token), _safe_name(leaf)))
@@ -374,7 +487,7 @@ def render_pdf(names, pdf, token, h1s, h2s, overrides, label1, label2, args):
         canvas.cd(slot if grid else 0)
         keep.append(draw_pair(h1s[name], h2s[name],
                               label1, label2, logy,
-                              args.norm, logx))
+                              args.norm, logx, args.ratio))
         if slot == per_page:
             canvas.Print(pdf)        # finished page
             if grid:
@@ -505,6 +618,15 @@ def main(argv=None):
     parser.add_argument("--autoscaleY", dest="autoscaleY", action="store_true",
                         help="auto log-Y when one bin is > 5x every other bin "
                              "(per plot; also honors 'logy' from the config)")
+    parser.add_argument("--ratio", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="add a panel under each overlay (1/4 its height, "
+                             "shared x-axis) showing the bin-by-bin ratio "
+                             "label1/label2 (input1/input2); the ratio y-axis "
+                             "auto-ranges, with a dashed reference line at 1. "
+                             "Applies to both the PDFs and the --macros .C "
+                             "files. Default comes from the config key \"ratio\" "
+                             "(true/false); --ratio/--no-ratio overrides it.")
     parser.add_argument("--run-stamp", dest="run_stamp", default=None,
                         help="read the histograms from <outdir>/RUN_STAMP/root "
                              "and write the PDFs to <outdir>/RUN_STAMP/pdf, "
@@ -523,6 +645,10 @@ def main(argv=None):
     # Labels: a command-line flag wins, else the config, else the es/cc default.
     label1 = args.label1 or cfg.get("label1") or "es"
     label2 = args.label2 or cfg.get("label2") or "cc"
+    # Ratio panel: --ratio/--no-ratio wins; otherwise the config key "ratio"
+    # (true/false); otherwise off. Resolved onto args so process_pair sees it.
+    if args.ratio is None:
+        args.ratio = bool(cfg.get("ratio", False))
 
     # Direct two-file mode: --input1/--input2 point straight at the files and
     # the directory/prefix glob is bypassed.
