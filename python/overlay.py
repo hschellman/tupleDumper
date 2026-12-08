@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 20:59 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-08 at 03:31 UTC
 """
 overlay.py
 
@@ -77,7 +77,8 @@ import ROOT
 
 # Reuse the config helpers from tuple_dumper so override keys behave the same.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tuple_dumper import load_config, run_output_base   # noqa: E402
+from tuple_dumper import (load_config, run_output_base,   # noqa: E402
+                          VALID_CONFIG_KEYS)
 import runconfig as rc   # noqa: E402  (local, ROOT-free settings resolver)
 
 ROOT.gROOT.SetBatch(True)
@@ -642,6 +643,12 @@ def main(argv=None):
             sys.exit("ERROR: could not load library: {}".format(lib))
 
     cfg = load_config(args.config)
+    # Same unknown-key guard as tuple_dumper.py, reusing its VALID_CONFIG_KEYS
+    # so both tools agree on what is valid in the shared config files.
+    try:
+        rc.check_keys(cfg, VALID_CONFIG_KEYS)
+    except rc.ConfigKeyError as exc:
+        sys.exit("ERROR: {} in {}".format(exc, args.config))
     overrides = cfg["overrides"]
     # Resolve the settings that may come from the command line or the config
     # (via runconfig): each label is the flag, else the config key -- both are

@@ -14,7 +14,7 @@
   //   "MasterAnaDev": "MasterAnaDev_vtx_module>0 && UpstreamInlineEnergy>=0"
   // },
 
-  "selections":{"MasterAnaDev":"vtx[2]>5800 && vtx[2]<8500 && multiplicity>0 && muon_Pz> 1.5 "},
+  "selection":{"MasterAnaDev":"vtx[2]>5800 && vtx[2]<8500 && multiplicity>0 &&  MasterAnaDev_vtx_module > -1 "},
 
   "nbins": 50,
   

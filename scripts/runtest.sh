@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 01:14 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-07 at 21:50 UTC
 #
 # runtest.sh -- GENERIC config-driven dump + overlay. One script for any test
 # (DUNE escc, DUNE ccbkg, MINERvA, ...).
@@ -8,12 +8,17 @@
 # --config straight to python/tuple_dumper.py and python/overlay.py and lets
 # THEM read the inputs/labels/outdir and create whatever directory structure is
 # missing. The only thing it adds is a fresh per-run stamp (--run-stamp), named
-# <config-basename>_<UTC>, so each run lands in its own self-contained directory
-# and runs for different configs stay visibly apart:
+# <config-basename>_<UTC>_<limit>, so each run lands in its own self-contained
+# directory and runs for different configs -- or for the same config at a
+# different entry limit -- stay visibly apart. The <limit> tag tells big
+# production runs from small test runs at a glance: with no --limit given it is
+# tuple_dumper.py's own default (read from its argparse, e.g. 50000 -- a small
+# test), "all" means --limit 0 (every entry), otherwise it is the number of
+# entries requested:
 #
-#     <config outdir>/<config>_<UTC>/root    histograms (tuple_dumper.py)
-#     <config outdir>/<config>_<UTC>/config  the binning actually used
-#     <config outdir>/<config>_<UTC>/pdf     overlay PDFs (overlay.py)
+#     <config outdir>/<config>_<UTC>_<limit>/root    histograms (tuple_dumper.py)
+#     <config outdir>/<config>_<UTC>_<limit>/config  the binning actually used
+#     <config outdir>/<config>_<UTC>_<limit>/pdf     overlay PDFs (overlay.py)
 #
 # Defaults (limit, processors, autoscale, ...) live in the python code, not
 # here: any option you do not pass is simply left off, so tuple_dumper.py /
@@ -92,6 +97,12 @@ CONFIG=""
 DUMP_OPTS=()
 # Overlay-only flags (forwarded to overlay.py, not the dump step).
 OVERLAY_OPTS=()
+# Label for the run-stamp directory that records the entry limit, so big
+# production runs and small test runs stay visibly apart. Empty means no --limit
+# was given; at stamp-build time we then read tuple_dumper.py's own default and
+# show that number (so the value stays owned by the python -- we never hardcode
+# it here). A passed --limit sets this below to its value (0 becomes "all").
+LIMIT_TAG=""
 
 # No arguments at all: show usage and stop.
 if [ "$#" -eq 0 ]; then
@@ -110,14 +121,14 @@ need_arg() {   # need_arg <flag> <value>
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -c|--config)      need_arg "$1" "${2:-}"; CONFIG="$2";                 shift 2;;
-        -l|--limit)       need_arg "$1" "${2:-}"; DUMP_OPTS+=(--limit "$2");      shift 2;;
+        -l|--limit)       need_arg "$1" "${2:-}"; DUMP_OPTS+=(--limit "$2"); LIMIT_TAG="$2"; shift 2;;
         -p|--processors)  need_arg "$1" "${2:-}"; DUMP_OPTS+=(--processors "$2"); shift 2;;
         -a|--autoscale)   need_arg "$1" "${2:-}"; DUMP_OPTS+=(--autoscale "$2");  shift 2;;
         --ratio)          OVERLAY_OPTS+=(--ratio);                 shift;;
         --no-ratio)       OVERLAY_OPTS+=(--no-ratio);              shift;;
         -h|--help)        usage; exit 0;;
         --config=*)       CONFIG="${1#*=}";                        shift;;
-        --limit=*)        DUMP_OPTS+=(--limit "${1#*=}");          shift;;
+        --limit=*)        DUMP_OPTS+=(--limit "${1#*=}"); LIMIT_TAG="${1#*=}"; shift;;
         --processors=*)   DUMP_OPTS+=(--processors "${1#*=}");     shift;;
         --autoscale=*)    DUMP_OPTS+=(--autoscale "${1#*=}");      shift;;
         --)            shift; break;;
@@ -163,11 +174,24 @@ cd "$PROJECT"
 
 # One run-stamp for this run; both python steps share it via --run-stamp so
 # they write into (and read from) the same fresh <outdir>/<stamp>/ directory.
-# The stamp is <config-basename>_<UTC>, so runs for different configs stay
-# visibly apart in a shared outdir (e.g. minerva_p6_5A_ignore_20261203T000405Z).
+# The stamp is <config-basename>_<UTC>_<limit>, so runs for different configs --
+# or the same config at a different entry limit -- stay visibly apart in a
+# shared outdir (e.g. minerva_p6_5A_ignore_20261203T000405Z_all for a full run,
+# ..._50000 for a small default test). No --limit => tuple_dumper.py's default
+# number, "all" => --limit 0 (every entry).
 CFG_BASE="$(basename "$CONFIG")"
 CFG_BASE="${CFG_BASE%.*}"          # drop the .json / .jsonc extension
-STAMP="${CFG_BASE}_$(date -u +%Y%m%dT%H%M%SZ)"
+LIMIT_TAG_DIR="$LIMIT_TAG"
+if [ -z "$LIMIT_TAG_DIR" ]; then
+    # No --limit given: show tuple_dumper.py's own default, read from its
+    # argparse line so the value is never duplicated here. Fall back to "def"
+    # if that line can't be found (file moved or reformatted).
+    LIMIT_TAG_DIR="$(sed -n 's/.*"--limit".*default=\([0-9][0-9]*\).*/\1/p' \
+                     "$HERE/../python/tuple_dumper.py" | head -1)"
+    [ -z "$LIMIT_TAG_DIR" ] && LIMIT_TAG_DIR="def"
+fi
+[ "$LIMIT_TAG_DIR" = "0" ] && LIMIT_TAG_DIR="all"   # --limit 0 means every entry
+STAMP="${CFG_BASE}_$(date -u +%Y%m%dT%H%M%SZ)_${LIMIT_TAG_DIR}"
 
 echo "=============================================================="
 echo " tupleDumper runtest"

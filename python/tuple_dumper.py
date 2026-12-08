@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 22:05 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-08 at 03:31 UTC
 """
 tuple_dumper.py
 
@@ -104,6 +104,7 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import partial
 
 import runconfig as rc  # local, ROOT-free CLI/config settings resolver
+from base_config_keys import BASE_CONFIG_KEYS  # hand-maintained structural keys
 
 import ROOT
 
@@ -635,6 +636,25 @@ def _settings_spec():
     ]
 
 
+# Valid top-level config keys, for runconfig.check_keys() -- so a misspelled key
+# (e.g. "selections" for "selection") is a FATAL error instead of being silently
+# ignored. There are two groups, unioned here into one set:
+#
+#   1. Keys that _settings_spec() already reads: harvested automatically with
+#      rc.config_keys(), so adding an rc.Config("x") source there makes "x" a
+#      valid key with no change needed here. (These are nbins, floor, ceiling,
+#      omit_arrays, autoscaleY, input1/2, label1/2.)
+#   2. Structural keys that no Setting names -- kept in the tiny stub file
+#      base_config_keys.py (BASE_CONFIG_KEYS). ADD A NEW DIRECTLY-READ TOP-LEVEL
+#      CONFIG KEY THERE. overlay.py imports the set below, so the two tools
+#      never disagree about what is valid.
+#
+# Keys starting with "_" (e.g. "_comment", "_help_top_level") are always allowed
+# as free-form notes and never need listing. Per-leaf keys like "logy"/"min"/
+# "max" live INSIDE "overrides", not at the top level, so they are not here.
+VALID_CONFIG_KEYS = rc.config_keys(_settings_spec()) | set(BASE_CONFIG_KEYS)
+
+
 def run_output_base(config, config_path):
     """
     Base output directory for a run: the config's "outdir" if set, else
@@ -1121,6 +1141,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
+    # Reject unknown top-level config keys (typos) before using anything -- a
+    # misspelled key is silently ignored otherwise. See VALID_CONFIG_KEYS.
+    try:
+        rc.check_keys(config, VALID_CONFIG_KEYS)
+    except rc.ConfigKeyError as exc:
+        sys.exit("ERROR: {} in {}".format(exc, args.config))
     # Where output goes. With --run-stamp, carve a fresh self-contained run dir
     # out of the config's outdir (histograms in root/, saved binning in
     # config/) -- this is how scripts/runtest.sh keeps runs apart without

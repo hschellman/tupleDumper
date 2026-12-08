@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 22:05 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-08 at 03:31 UTC
 """
 Unit tests for runconfig.py (the standalone CLI/config settings resolver).
 
@@ -257,6 +257,105 @@ class DumpTests(unittest.TestCase):
         self.assertNotIn("includeJson", loaded)
         self.assertEqual(loaded["floor"], -998)
         self.assertEqual(loaded["ignore"], ["Truth:*", "Meta:x"])
+
+
+class ConfigKeyTests(unittest.TestCase):
+    """config_keys() harvesting and check_keys() unknown-key detection."""
+
+    def test_config_keys_harvests_only_config_sources(self):
+        spec = [
+            rc.Setting("floor", [rc.Cli("floor"), rc.Config("floor")]),
+            rc.Setting("nbins", [rc.Config("nbins", present=rc.truthy),
+                                 rc.Cli("nbins")]),
+            rc.Setting("in1", [rc.Cli("in1"), rc.Config("input1"),
+                               rc.Env("THEFILE")]),
+            rc.Setting("ceiling", [rc.Const(1e12)]),   # no Config source
+        ]
+        self.assertEqual(rc.config_keys(spec), {"floor", "nbins", "input1"})
+
+    def test_config_keys_empty(self):
+        self.assertEqual(rc.config_keys([]), set())
+
+    def test_check_keys_all_valid_returns_empty(self):
+        cfg = {"floor": -1, "ceiling": 10, "_comment": "note", "_x": 1}
+        self.assertEqual(rc.check_keys(cfg, {"floor", "ceiling"}), [])
+
+    def test_check_keys_prefix_allows_free_form(self):
+        # "_anything" is allowed without being listed; a bare unknown is not.
+        self.assertEqual(
+            rc.check_keys({"_note": 1, "_help_top_level": "x"}, {"floor"}), [])
+
+    def test_check_keys_fatal_on_unknown(self):
+        with self.assertRaises(rc.ConfigKeyError):
+            rc.check_keys({"selections": {}}, {"selection", "floor"})
+
+    def test_check_keys_suggests_close_match(self):
+        try:
+            rc.check_keys({"selections": {}}, {"selection", "floor"})
+            self.fail("expected ConfigKeyError")
+        except rc.ConfigKeyError as exc:
+            self.assertIn("selections", str(exc))
+            self.assertIn("did you mean", str(exc))
+            self.assertIn("selection", str(exc))
+
+    def test_check_keys_no_hint_when_nothing_close(self):
+        try:
+            rc.check_keys({"whollyunrelated": 1}, {"floor", "ceiling"})
+            self.fail("expected ConfigKeyError")
+        except rc.ConfigKeyError as exc:
+            self.assertIn("whollyunrelated", str(exc))
+            self.assertNotIn("did you mean", str(exc))
+
+    def test_check_keys_warn_mode_collects_without_raising(self):
+        findings = rc.check_keys({"selections": {}, "floor": -1},
+                                 {"selection", "floor"}, on_unknown="warn")
+        self.assertEqual(findings, [("selections", "selection")])
+
+    def test_check_keys_collect_mode(self):
+        findings = rc.check_keys({"bogus": 1}, {"floor"}, on_unknown="collect")
+        self.assertEqual(findings, [("bogus", None)])
+
+    def test_check_keys_no_prefix_when_disabled(self):
+        # allow_prefix="" turns the "_" escape hatch off.
+        with self.assertRaises(rc.ConfigKeyError):
+            rc.check_keys({"_note": 1}, {"floor"}, allow_prefix="")
+
+
+class ConfigKeyIntegrationTests(unittest.TestCase):
+    """
+    tuple_dumper.VALID_CONFIG_KEYS must cover every real config, and overlay.py
+    must share the same set. Skipped when tuple_dumper cannot be imported.
+    """
+
+    def setUp(self):
+        try:
+            import tuple_dumper        # noqa: F401
+        except Exception:
+            self.skipTest("tuple_dumper (ROOT) not importable")
+
+    def test_every_shipped_config_passes(self):
+        import glob
+        import tuple_dumper as td
+        here = os.path.dirname(os.path.abspath(__file__))
+        cfg_dir = os.path.join(here, os.pardir, "config")
+        configs = glob.glob(os.path.join(cfg_dir, "*.json"))
+        self.assertTrue(configs, "no config/*.json found")
+        for path in configs:
+            cfg = td.load_config(path)
+            findings = rc.check_keys(cfg, td.VALID_CONFIG_KEYS,
+                                     on_unknown="collect")
+            self.assertEqual(findings, [],
+                             "{} has unknown keys: {}".format(path, findings))
+
+    def test_spec_keys_are_in_valid_set(self):
+        import tuple_dumper as td
+        self.assertTrue(
+            rc.config_keys(td._settings_spec()).issubset(td.VALID_CONFIG_KEYS))
+
+    def test_overlay_shares_the_same_set(self):
+        import tuple_dumper as td
+        import overlay
+        self.assertIs(overlay.VALID_CONFIG_KEYS, td.VALID_CONFIG_KEYS)
 
 
 class DuplicateKeyTests(unittest.TestCase):

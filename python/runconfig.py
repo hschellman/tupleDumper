@@ -1,4 +1,4 @@
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-05 at 21:23 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-08 at 03:31 UTC
 """
 runconfig.py -- resolve a tool's effective settings from several sources.
 
@@ -197,6 +197,85 @@ def resolve(args, config, settings, env=None):
     for setting in settings:
         resolved[setting.name] = setting.resolve(args, config, env)
     return Resolved(resolved)
+
+
+# --- validating config keys -------------------------------------------------
+#
+# A config file is just a dict, so a misspelled top-level key (e.g. "selections"
+# for "selection") is silently ignored -- nothing reads it, and the run quietly
+# does the wrong thing. check_keys() turns that into an explicit error.
+#
+# "Valid" is not something code can infer: it has to be declared. The point of
+# config_keys() is to declare it ONCE, in the place where a key already gets its
+# meaning -- the settings spec. Every Config("x") source both makes resolve()
+# read config["x"] AND vouches for "x" as a valid key, so harvesting those keys
+# can never drift from what the tool actually reads. Structural keys that no
+# Setting names (e.g. "overrides") are the only ones the caller lists by hand.
+
+class ConfigKeyError(Exception):
+    """Raised by check_keys() when a config has unknown top-level key(s)."""
+
+
+def config_keys(settings):
+    """
+    Return the set of config keys a settings spec declares: the `key` of every
+    Config source, across all the Settings (Cli/Env/Const sources contribute
+    nothing). Union the result with the structural keys no Setting names to get
+    the full set of valid keys to hand to check_keys().
+    """
+    keys = set()
+    for setting in settings:
+        for source in setting.sources:
+            if isinstance(source, Config):
+                keys.add(source.key)
+    return keys
+
+
+def check_keys(config, allowed, allow_prefix="_", on_unknown="error"):
+    """
+    Check every top-level key in `config` against `allowed` (a set/iterable of
+    valid key names). A key passes if it is in `allowed`, or -- when
+    `allow_prefix` is set -- starts with it (the free-form escape hatch, so
+    "_comment", "_note", etc. are always allowed without being listed). For each
+    key that is neither, a message is built with a difflib "did you mean X?"
+    hint when the key is close to a known one, so a typo like "selections"
+    points straight at "selection".
+
+    on_unknown decides what happens when there ARE unknown keys:
+      "error" (default) -- raise ConfigKeyError with all the messages (fatal).
+      "warn"            -- write each message to stderr (prefixed "WARNING: ")
+                           and carry on.
+      "collect"         -- do neither; just return the findings.
+
+    Returns a list of (key, suggestion_or_None) for the unknown keys (empty when
+    every key is valid), whatever on_unknown is.
+    """
+    import difflib
+    import sys
+    allowed = set(allowed)
+    findings = []
+    for key in config:
+        if key in allowed:
+            continue
+        if allow_prefix and isinstance(key, str) and key.startswith(allow_prefix):
+            continue
+        match = difflib.get_close_matches(key, [k for k in allowed
+                                                if isinstance(k, str)], n=1)
+        findings.append((key, match[0] if match else None))
+    if not findings:
+        return findings
+    messages = []
+    for key, hint in findings:
+        msg = "unknown config key {!r}".format(key)
+        if hint:
+            msg += " -- did you mean {!r}?".format(hint)
+        messages.append(msg)
+    if on_unknown == "error":
+        raise ConfigKeyError("; ".join(messages))
+    if on_unknown == "warn":
+        for msg in messages:
+            sys.stderr.write("WARNING: " + msg + "\n")
+    return findings
 
 
 # --- dumping the effective config -------------------------------------------
