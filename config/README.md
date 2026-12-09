@@ -36,13 +36,19 @@ never disagree):
    automatically from `_settings_spec()` by `runconfig.config_keys()`: every
    `rc.Config("x")` source both makes the resolver read `config["x"]` *and*
    marks `"x"` valid. You do **not** list these by hand.
-   (Currently: `nbins`, `floor`, `ceiling`, `omit_arrays`, `autoscaleY`,
-   `input1`, `input2`, `label1`, `label2`.)
+   (Currently: `nbins`, `floor`, `ceiling`, `omit_arrays`, `omit_sz`, `limit`,
+   `processors`, `save_ranges`, `autoscaleN`, `autoscaleX`, `input1`, `input2`,
+   `label1`, `label2`.) Nearly every command-line flag has a matching config
+   key of the same name, so a run can be driven entirely from the config; the
+   flag overrides the config when both are given (except `nbins`, `omit_arrays`
+   and `omit_sz`, where the config value wins, by long-standing convention).
+   The only flags with **no** config key are `--config` itself (it bootstraps
+   loading) and `--run-stamp` (per-run scratch set by `scripts/runtest.sh`).
 
 2. **Structural keys no setting names**, kept in the tiny stub file
    `python/base_config_keys.py` as the plain list `BASE_CONFIG_KEYS`:
-   `overrides`, `ignore`, `selection`, `outdir`, `includeJson`, `omit_sz`,
-   `ratio`. `tuple_dumper.py` unions this list with group 1.
+   `overrides`, `ignore`, `selection`, `outdir`, `includeJson`, `ratio`.
+   `tuple_dumper.py` unions this list with group 1.
 
 Any key **starting with `_`** (e.g. `_comment`, `_help_top_level`, or a
 `_note` you add) is always allowed as a free-form annotation and never needs

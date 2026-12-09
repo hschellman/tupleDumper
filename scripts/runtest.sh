@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-07 at 21:50 UTC
+# modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-08 at 03:31 UTC
 #
 # runtest.sh -- GENERIC config-driven dump + overlay. One script for any test
 # (DUNE escc, DUNE ccbkg, MINERvA, ...).
@@ -26,7 +26,7 @@
 #
 # Usage (RUN it, do NOT 'source' it).  Every option takes a short OR long form
 # (and a long option may be written --opt=value), matching tuple_dumper.py:
-#   scripts/runtest.sh -c CONFIG [-l LIMIT] [-p PROCS] [-a MODE]
+#   scripts/runtest.sh -c CONFIG [-l LIMIT] [-p PROCS] [-a MODE] [-N N]
 #   scripts/runtest.sh --config CONFIG [--limit LIMIT] [--processors PROCS]
 #   scripts/runtest.sh -h | --help
 #
@@ -35,8 +35,10 @@
 #                            tuple_dumper.py). Pass 0 for all (slow).
 #   -p, --processors PROCS   1 = single process, 2 = the two inputs in separate
 #                            processes (default in tuple_dumper.py).
-#   -a, --autoscale MODE     axis trimming: off | left | right | both
+#   -a, --autoscaleX MODE    value-axis trimming: off | left | right | both
 #                            (default in tuple_dumper.py).
+#   -N, --autoscaleN N       stddevs kept per trimmed side (0 disables; default
+#                            in tuple_dumper.py). Forwarded to the dump step.
 #   -h, --help               show usage and exit.
 #
 # Run `source setup.sh` ONCE per session first -- it activates the cltest conda
@@ -66,7 +68,7 @@ usage() {
 runtest.sh -- generic config-driven histogram dump + overlay.
 
 Usage:
-  scripts/runtest.sh -c CONFIG [-l LIMIT] [-p PROCESSORS] [-a MODE] [--ratio]
+  scripts/runtest.sh -c CONFIG [-l LIMIT] [-p PROCESSORS] [-a MODE] [-N N] [--ratio]
 
 Options (each takes a short OR long form; defaults live in the python code):
   -c, --config CONFIG        JSON config carrying input1/label1/input2/label2
@@ -74,8 +76,10 @@ Options (each takes a short OR long form; defaults live in the python code):
   -l, --limit LIMIT          max entries read per tuple (0 = all, slow)
   -p, --processors PROCS     1 = single process, 2 = the two inputs in
                              separate processes
-  -a, --autoscale MODE       trim axes toward mean +/- 5*stddev:
+  -a, --autoscaleX MODE      trim the value (x) axis toward mean +/- N*stddev:
                              off | left | right | both
+  -N, --autoscaleN N         N, the number of stddevs kept on each trimmed
+                             side (0 disables, same as -a off). Default 5.
   --ratio, --no-ratio        forwarded to overlay.py: add (or suppress) the
                              label1/label2 ratio panel under each overlay.
                              Overrides the config's "ratio" key.
@@ -123,14 +127,16 @@ while [ "$#" -gt 0 ]; do
         -c|--config)      need_arg "$1" "${2:-}"; CONFIG="$2";                 shift 2;;
         -l|--limit)       need_arg "$1" "${2:-}"; DUMP_OPTS+=(--limit "$2"); LIMIT_TAG="$2"; shift 2;;
         -p|--processors)  need_arg "$1" "${2:-}"; DUMP_OPTS+=(--processors "$2"); shift 2;;
-        -a|--autoscale)   need_arg "$1" "${2:-}"; DUMP_OPTS+=(--autoscale "$2");  shift 2;;
+        -a|--autoscaleX)  need_arg "$1" "${2:-}"; DUMP_OPTS+=(--autoscaleX "$2"); shift 2;;
+        -N|--autoscaleN)  need_arg "$1" "${2:-}"; DUMP_OPTS+=(--autoscaleN "$2"); shift 2;;
         --ratio)          OVERLAY_OPTS+=(--ratio);                 shift;;
         --no-ratio)       OVERLAY_OPTS+=(--no-ratio);              shift;;
         -h|--help)        usage; exit 0;;
         --config=*)       CONFIG="${1#*=}";                        shift;;
         --limit=*)        DUMP_OPTS+=(--limit "${1#*=}"); LIMIT_TAG="${1#*=}"; shift;;
         --processors=*)   DUMP_OPTS+=(--processors "${1#*=}");     shift;;
-        --autoscale=*)    DUMP_OPTS+=(--autoscale "${1#*=}");      shift;;
+        --autoscaleX=*)   DUMP_OPTS+=(--autoscaleX "${1#*=}");     shift;;
+        --autoscaleN=*)   DUMP_OPTS+=(--autoscaleN "${1#*=}");     shift;;
         --)            shift; break;;
         -*)            echo "ERROR: unknown option '$1'." >&2
                        echo >&2; usage; exit 1;;
@@ -184,9 +190,9 @@ CFG_BASE="${CFG_BASE%.*}"          # drop the .json / .jsonc extension
 LIMIT_TAG_DIR="$LIMIT_TAG"
 if [ -z "$LIMIT_TAG_DIR" ]; then
     # No --limit given: show tuple_dumper.py's own default, read from its
-    # argparse line so the value is never duplicated here. Fall back to "def"
-    # if that line can't be found (file moved or reformatted).
-    LIMIT_TAG_DIR="$(sed -n 's/.*"--limit".*default=\([0-9][0-9]*\).*/\1/p' \
+    # DEFAULT_LIMIT constant so the value is never duplicated here. Fall back to
+    # "def" if that line can't be found (file moved or reformatted).
+    LIMIT_TAG_DIR="$(sed -n 's/^DEFAULT_LIMIT *= *\([0-9][0-9]*\).*/\1/p' \
                      "$HERE/../python/tuple_dumper.py" | head -1)"
     [ -z "$LIMIT_TAG_DIR" ] && LIMIT_TAG_DIR="def"
 fi

@@ -40,7 +40,7 @@ Usage:
     python tuple_dumper.py --input1=a.root --input2=b.root --limit=100000 -o out
     python tuple_dumper.py --input1=a.root --input2=b.root --config=ranges.json
     python tuple_dumper.py --input1=mc.txt --input2=data.txt   # chain lists
-    python tuple_dumper.py ... --floor=-9999 --autoscale --omit_sz
+    python tuple_dumper.py ... --floor=-9999 --autoscaleX=both --omit_sz
 
 If --input1/--input2 are omitted they fall back to $THENEWESFILE and
 $THENEWCCFILE.  --config points at a JSON file that overrides the automatic
@@ -76,11 +76,12 @@ Other options:
                     that side) -- e.g. give a MeV^2 Q^2 leaf a high "ceiling"
                     while the global one stays low. These override keys are
                     separate from "min"/"max", which are only axis bounds.
-    --autoscale M   trim each axis toward mean +/- Y*stddev on side M:
-                    off | left | right | both  (default: left -- trims the low
-                    end only and keeps the real data max, so tails stay shown)
-    --autoscaleY N  Y, the number of stddevs kept on each trimmed side
-                    (default 5); 0 disables autoscaling. Also a config key.
+    --autoscaleX M  trim each leaf's VALUE (x) axis toward mean +/- N*stddev on
+                    side M: off | left | right | both  (default: left -- trims
+                    the low end only, keeps the real data max, tails stay shown)
+    --autoscaleN N  N, the number of stddevs kept on each trimmed side
+                    (default 5); 0 disables autoscaling. Both are also config
+                    keys (the flag overrides the config).
     --omit_sz       skip array-size counter leaves (names ending in _sz)
     --omit_arrays   skip numeric array (RVec) leaves (default: histogram them
                     by flattening elements); a config "omit_arrays" overrides it
@@ -584,7 +585,9 @@ def load_config(path):
              "ceiling": None,
              "outdir": None, "input1": None, "input2": None,
              "label1": None, "label2": None, "selection": {},
-             "autoscaleY": None, "omit_arrays": None}
+             "autoscaleN": None, "autoscaleX": None, "omit_arrays": None,
+             "omit_sz": None, "limit": None, "processors": None,
+             "save_ranges": None}
     if not path:
         return empty
     if not os.path.isfile(path):
@@ -595,20 +598,33 @@ def load_config(path):
     return cfg
 
 
+# Default entry limit, in ONE place: the --limit flag defaults to None (so the
+# command line only "wins" when actually given), and this is the fallback the
+# settings spec uses. scripts/runtest.sh also reads this line to label the run
+# directory, so keep "DEFAULT_LIMIT = <number>" on one line.
+DEFAULT_LIMIT = 50000
+
+
 def _settings_spec():
     """
     Declare how each run setting is resolved from its sources (command line,
     config, environment, default), for runconfig.resolve(). Precedence is the
     source ORDER -- the first present source wins:
 
-      * floor, ceiling, autoscaleY, input1/2, label1/2 are command-line-first
-        (a flag overrides the config); ceiling falls back to a high 1e12 and
-        autoscaleY to 5 when neither side sets them; the inputs fall back to
-        the legacy THENEWESFILE/THENEWCCFILE environment variables.
-      * nbins and omit_arrays are config-first (a config value overrides the
-        flag), preserving this tool's long-standing behaviour -- hence the
-        reversed source order. nbins uses a truthy test so a config 0 falls
-        through to the -n flag.
+      * floor, ceiling, autoscaleN, autoscaleX, limit, processors,
+        save_ranges, input1/2, label1/2 are command-line-first (a flag
+        overrides the config). Fallbacks when neither side sets them: ceiling
+        1e12, autoscaleN 5, autoscaleX "left", limit 50000, processors 1; the
+        inputs fall back to the legacy THENEWESFILE/THENEWCCFILE env vars.
+      * nbins, omit_arrays and omit_sz are config-first (a config value
+        overrides the flag), preserving this tool's long-standing behaviour --
+        hence the reversed source order. nbins uses a truthy test so a config 0
+        falls through to the -n flag.
+
+    Every command-line flag that makes sense in a saved run also has a matching
+    config key of the same name, so a run can be driven entirely from --config
+    (the exceptions are --config itself, which bootstraps loading, and
+    --run-stamp, which is per-run scratch set by scripts/runtest.sh).
 
     The caller still owns argument parsing; this only maps the parsed args plus
     the loaded config onto resolved values.
@@ -621,8 +637,18 @@ def _settings_spec():
                                   default=1e12),
         rc.Setting("omit_arrays", [rc.Config("omit_arrays"),
                                    rc.Cli("omit_arrays")]),
-        rc.Setting("autoscaleY",  [rc.Cli("autoscaleY"),
-                                   rc.Config("autoscaleY")], default=5),
+        rc.Setting("omit_sz",     [rc.Config("omit_sz"),
+                                   rc.Cli("omit_sz")]),
+        rc.Setting("limit",       [rc.Cli("limit"), rc.Config("limit")],
+                                  default=DEFAULT_LIMIT),
+        rc.Setting("processors",  [rc.Cli("processors"),
+                                   rc.Config("processors")], default=1),
+        rc.Setting("save_ranges", [rc.Cli("save_ranges"),
+                                   rc.Config("save_ranges")]),
+        rc.Setting("autoscaleN",  [rc.Cli("autoscaleN"),
+                                   rc.Config("autoscaleN")], default=5),
+        rc.Setting("autoscaleX",  [rc.Cli("autoscaleX"),
+                                   rc.Config("autoscaleX")], default="left"),
         rc.Setting("input1",      [rc.Cli("input1", present=rc.truthy),
                                    rc.Config("input1", present=rc.truthy),
                                    rc.Env("THENEWESFILE")]),
@@ -643,7 +669,7 @@ def _settings_spec():
 #   1. Keys that _settings_spec() already reads: harvested automatically with
 #      rc.config_keys(), so adding an rc.Config("x") source there makes "x" a
 #      valid key with no change needed here. (These are nbins, floor, ceiling,
-#      omit_arrays, autoscaleY, input1/2, label1/2.)
+#      omit_arrays, autoscaleN, input1/2, label1/2.)
 #   2. Structural keys that no Setting names -- kept in the tiny stub file
 #      base_config_keys.py (BASE_CONFIG_KEYS). ADD A NEW DIRECTLY-READ TOP-LEVEL
 #      CONFIG KEY THERE. overlay.py imports the set below, so the two tools
@@ -1070,16 +1096,18 @@ def main(argv=None):
                         "(required: this flag or config 'label1')")
     parser.add_argument("--label2", help="output filename prefix for input2 "
                         "(required: this flag or config 'label2')")
-    parser.add_argument("-l", "--limit", type=int, default=50000,
+    parser.add_argument("-l", "--limit", type=int, default=None,
                         help="max entries read per tuple (default 50000; "
                              "0 = all -- slow, the TP trees have 120-180M "
-                             "entries).")
-    parser.add_argument("-p", "--processors", type=int, default=1,
+                             "entries). Also a config key 'limit'; the flag "
+                             "overrides it.")
+    parser.add_argument("-p", "--processors", type=int, default=None,
                         help="process-level parallelism (default 1 = single, "
                              "safe for spinning disk). 2 = process input1 and "
                              "input2 in two separate processes (true "
                              "parallelism, no GIL). Values >2 are treated as 2 "
-                             "(there are only two inputs).")
+                             "(there are only two inputs). Also a config key "
+                             "'processors'; the flag overrides it.")
     parser.add_argument("-o", "--outdir",
                         help="output directory (overrides the 'outdir' in "
                              "--config; default: current dir / $PWD)")
@@ -1093,7 +1121,8 @@ def main(argv=None):
                              "file (default: <outdir>/binning_found.json); a "
                              "UTC timestamp is inserted before .json so runs "
                              "keep distinct versions. Reuse it with --config. "
-                             "Pass 'none' to disable.")
+                             "Pass 'none' to disable. Also a config key "
+                             "'save_ranges'; the flag overrides it.")
     parser.add_argument("--floor", type=float, default=None,
                         help="per leaf, keep only values strictly > FLOOR "
                              "before ranging/filling, dropping low sentinels "
@@ -1107,24 +1136,27 @@ def main(argv=None):
                              "would otherwise stretch the axis. Default 1e12; "
                              "e.g. --ceiling 1e6 for MINERvA. Overrides a "
                              "'ceiling' in --config; set very large to disable")
-    parser.add_argument("--autoscale", choices=["off", "left", "right", "both"],
-                        default="left",
-                        help="trim each leaf's axis toward mean +/- 5*stddev "
-                             "instead of the full data range, on the chosen "
-                             "side(s): 'left' trims the low end only (keeps the "
-                             "real data maximum -- the default, so long tails "
-                             "stay visible), 'right' trims the high end only, "
-                             "'both' trims both, 'off' uses the full "
-                             "[min, max] range. Leaves with an explicit "
-                             "min/max in --config are always left as configured.")
-    parser.add_argument("--autoscaleY", type=int, default=None, metavar="N",
+    parser.add_argument("--autoscaleX", choices=["off", "left", "right", "both"],
+                        default=None,
+                        help="trim each leaf's VALUE (x) axis toward mean +/- "
+                             "N*stddev (N from --autoscaleN) instead of the full "
+                             "data range, on the chosen side(s): 'left' trims the "
+                             "low end only (keeps the real data maximum, so long "
+                             "tails stay visible), 'right' trims the high end "
+                             "only, 'both' trims both, 'off' uses the full "
+                             "[min, max] range. Leaves with an explicit min/max "
+                             "in --config are always left as configured. May "
+                             "also be set with an 'autoscaleX' config key; the "
+                             "flag overrides it. Default 'left'.")
+    parser.add_argument("--autoscaleN", type=int, default=None, metavar="N",
                         help="number of standard deviations to keep on each "
-                             "autoscaled side (the Y in mean +/- Y*stddev); "
-                             "0 disables autoscaling just like --autoscale off. "
-                             "Default 5. Overrides an 'autoscaleY' in --config.")
+                             "autoscaled side (the N in mean +/- N*stddev); "
+                             "0 disables autoscaling just like --autoscaleX off. "
+                             "Default 5. Overrides an 'autoscaleN' in --config.")
     parser.add_argument("--omit_sz", action="store_true",
                         help="skip leaves whose name ends in '_sz' (array-size "
-                             "counters)")
+                             "counters). A config \"omit_sz\": true/false "
+                             "OVERRIDES this flag (like omit_arrays).")
     parser.add_argument("--omit_arrays", action="store_true",
                         help="skip numeric ARRAY (RVec) leaves. By default each "
                              "array leaf (e.g. MasterAnaDev_BlobNClusters) is "
@@ -1186,20 +1218,27 @@ def main(argv=None):
     for key in sorted(selection):
         print("Selection [{}]: keep entries with  {}".format(
             key, selection[key]))
-    # autoscaleY is the number of stddevs kept on each trimmed side; 0 disables
-    # autoscaling entirely (resolved in _settings_spec(): --autoscaleY, else
-    # the config "autoscaleY", else the historical default of 5).
-    nsigma = settings.autoscaleY
-    need_stats = args.autoscale != "off" and nsigma != 0
+    # autoscaleN is the number of stddevs kept on each trimmed side; 0 disables
+    # autoscaling entirely (resolved in _settings_spec(): --autoscaleN, else
+    # the config "autoscaleN", else the historical default of 5).
+    nsigma = settings.autoscaleN
+    # autoscaleX is the side(s) to trim; it may come from the config, which
+    # argparse's 'choices' does not police, so validate the resolved value here.
+    autoscale_x = settings.autoscaleX
+    if autoscale_x not in ("off", "left", "right", "both"):
+        sys.exit("ERROR: autoscaleX must be one of off/left/right/both, got {!r} "
+                 "(from --autoscaleX or the config 'autoscaleX')"
+                 .format(autoscale_x))
+    need_stats = autoscale_x != "off" and nsigma != 0
     if need_stats:
         sides = {"left": "low end", "right": "high end",
-                 "both": "both ends"}[args.autoscale]
+                 "both": "both ends"}[autoscale_x]
         print("Autoscale: {} -- trim the {} toward mean +/- {}*stddev.".format(
-            args.autoscale, sides, nsigma))
-    elif args.autoscale == "off":
+            autoscale_x, sides, nsigma))
+    elif autoscale_x == "off":
         print("Autoscale: off -- full [min, max] data range.")
     else:
-        print("Autoscale: off (autoscaleY=0) -- full [min, max] data range.")
+        print("Autoscale: off (autoscaleN=0) -- full [min, max] data range.")
 
     # Input files and labels: a command-line flag wins, else the --config
     # ("input1"/"input2"/"label1"/"label2"), else the legacy env vars
@@ -1228,18 +1267,18 @@ def main(argv=None):
 
     # Parallelism policy (default: single process -- safe for spinning disk).
     # --processors splits the work across the two inputs, so it is capped to 2.
-    if args.processors > 2:
+    if settings.processors > 2:
         print("NOTE: --processors {} capped to 2 (there are two inputs)."
-              .format(args.processors))
-    nproc = max(1, min(2, args.processors))
+              .format(settings.processors))
+    nproc = max(1, min(2, settings.processors))
     if nproc > 1:
         mode, nworkers = "proc", nproc
         print("Processors: 2 -- input1 and input2 in separate processes.")
     else:
         mode, nworkers = "serial", 1
         print("Single process (safe for spinning disk).")
-    if args.limit and args.limit > 0:
-        print("Entry limit {} per tuple.".format(args.limit))
+    if settings.limit and settings.limit > 0:
+        print("Entry limit {} per tuple.".format(settings.limit))
 
     if not os.path.isdir(outdir):
         os.makedirs(outdir)
@@ -1318,8 +1357,8 @@ def main(argv=None):
     print("\nPass 1/2: scanning ranges ...")
     # Scan each input (optionally the two in parallel processes), then MERGE the
     # partials deterministically so the output never depends on worker ordering.
-    scan_fn = partial(scan_input, limit=args.limit, ignore=ignore, floor=floor,
-                      ceiling=ceiling, omit_sz=args.omit_sz,
+    scan_fn = partial(scan_input, limit=settings.limit, ignore=ignore, floor=floor,
+                      ceiling=ceiling, omit_sz=settings.omit_sz,
                       omit_arrays=omit_arrays,
                       autoscale=need_stats, selection=selection,
                       overrides=overrides)
@@ -1373,9 +1412,9 @@ def main(argv=None):
                 if st and st[2] > 0:
                     _n, mean, std = st
                     new_lo, new_hi = lo, hi
-                    if args.autoscale in ("left", "both"):
+                    if autoscale_x in ("left", "both"):
                         new_lo = max(lo, mean - nsigma * std)
-                    if args.autoscale in ("right", "both"):
+                    if autoscale_x in ("right", "both"):
                         new_hi = min(hi, mean + nsigma * std)
                     if new_hi > new_lo:
                         lo, hi = new_lo, new_hi
@@ -1429,7 +1468,7 @@ def main(argv=None):
             found["{}:{}".format(tree_path, col)] = entry
 
     # Save the binning actually used, as a reusable config.
-    save_path = args.save_ranges
+    save_path = settings.save_ranges
     if save_path is None:
         save_dir = run_cfg_dir if run_cfg_dir else outdir
         save_path = os.path.join(save_dir, "binning_found.json")
@@ -1443,7 +1482,7 @@ def main(argv=None):
     # ---- Pass 2: fill and write one output file per (input file, tree) -----
     print("\nPass 2/2: filling histograms -> {} ...".format(
         os.path.abspath(outdir)))
-    fill_fn = partial(fill_input, binning=binning, limit=args.limit,
+    fill_fn = partial(fill_input, binning=binning, limit=settings.limit,
                       floor=floor, ceiling=ceiling, outdir=outdir,
                       selection=selection, overrides=overrides)
     n_out = sum(run_per_input(fill_fn, per_file, mode, nworkers))

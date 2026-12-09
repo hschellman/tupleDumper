@@ -22,8 +22,8 @@ BASE_CONFIG_KEYS = [
     "overrides",    # per-leaf override dict
     "ignore",       # list of leaves/trees to skip
     "selection",    # per-tree entry-level Filter expressions
-    "outdir",       # output directory
+    "outdir",       # output directory (CLI -o/--outdir overrides; bespoke, not
+                    # a settings-spec entry, so it stays listed here)
     "includeJson",  # shared fragment file(s) to merge in
-    "omit_sz",      # drop size/index companion leaves
     "ratio",        # overlay.py ratio panel (read by overlay, shared config)
 ]

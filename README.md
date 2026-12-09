@@ -1,4 +1,4 @@
-<!-- modified using Claude Code with Opus 4.8 by H. Schellman on 2026-11-29 at 23:02 UTC -->
+<!-- modified using Claude Code with Opus 4.8 by H. Schellman on 2026-12-08 at 03:31 UTC -->
 # tupleDumper
 
 Histogram every scalar float/integer leaf of every tree ("tuple") in two
@@ -123,7 +123,7 @@ python python/overlay.py --indir out --label1=es --label2=cc --norm \
 | `--ceiling X` | Require each leaf value be **strictly < X** (same per-leaf rule as `--floor`), so blow-up/garbage values are dropped before they stretch the axis (and its 2% padding) into huge edges. **Default `1e12`**; e.g. `--ceiling 1e6` for MINERvA. Overrides a `ceiling` in `--config`; set very large to disable. |
 
 Auto-ranged axes get 2% padding on each side, **except** that a non-negative data minimum is never padded below zero — the axis just starts at `0` (genuinely negative data is still padded normally).
-| `--autoscale` | Set each leaf's axis to **mean ± 5·stddev** (over both files, clamped to the data range) instead of the full range. Leaves with an explicit `min`/`max` in `--config` are left as configured. Off by default (full range). |
+| `--autoscaleX M` | Trim each leaf's **value (x) axis** toward **mean ± N·stddev** (N from `--autoscaleN`, default 5; computed over both files, clamped to the data range) on side `M` = `off` \| `left` \| `right` \| `both`. **Default `left`** — trims the **low** end only (keeps the high end), so low tails/sentinels don't dominate while peaks stay visible. `right` trims only the high end, `both` trims both, `off` uses the full data range (no trimming). Leaves with an explicit `min`/`max` in `--config` are always left as configured. Also a config key (`"autoscaleX"`); the flag overrides it. To stop the default left-side trim, pass `--autoscaleX off` (or `-a off` to `runtest.sh`). |
 | `--omit_sz` | Skip leaves whose name ends in `_sz` (array-size counters). |
 | `--omit_arrays` | Skip numeric **array** (`RVec`/`vector`) leaves. By **default** each array leaf (e.g. `MasterAnaDev_BlobNClusters`, `EnergyPointsE`) is histogrammed by flattening **all its elements** across entries into one 1-D histogram, with the per-leaf `--floor`/`--ceiling` window applied element by element. This is independent of `--omit_sz` (the `_sz` counters are separate scalar leaves). A config `"omit_arrays": true`/`false` **overrides** this flag. |
 

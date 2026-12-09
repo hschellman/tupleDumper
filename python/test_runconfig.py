@@ -166,9 +166,22 @@ def _old_tuple_dumper_formulas(args, config, env):
     out["omit_arrays"] = (config["omit_arrays"]
                           if config["omit_arrays"] is not None
                           else args.omit_arrays)
-    out["autoscaleY"] = (args.autoscaleY if args.autoscaleY is not None
-                         else config["autoscaleY"]
-                         if config["autoscaleY"] is not None else 5)
+    out["omit_sz"] = (config["omit_sz"] if config["omit_sz"] is not None
+                      else args.omit_sz)
+    out["limit"] = (args.limit if args.limit is not None
+                    else config["limit"] if config["limit"] is not None
+                    else 50000)
+    out["processors"] = (args.processors if args.processors is not None
+                         else config["processors"]
+                         if config["processors"] is not None else 1)
+    out["save_ranges"] = (args.save_ranges if args.save_ranges is not None
+                          else config["save_ranges"])
+    out["autoscaleN"] = (args.autoscaleN if args.autoscaleN is not None
+                         else config["autoscaleN"]
+                         if config["autoscaleN"] is not None else 5)
+    out["autoscaleX"] = (args.autoscaleX if args.autoscaleX is not None
+                         else config["autoscaleX"]
+                         if config["autoscaleX"] is not None else "left")
     out["input1"] = args.input1 or config["input1"] or env.get("THENEWESFILE")
     out["input2"] = args.input2 or config["input2"] or env.get("THENEWCCFILE")
     out["label1"] = args.label1 or config["label1"]
@@ -193,14 +206,20 @@ class TupleDumperSpecEquivalenceTests(unittest.TestCase):
         arg_choices = {
             "nbins": [None, 50, 100], "floor": [None, -500.0],
             "ceiling": [None, 2e6], "omit_arrays": [True, False],
-            "autoscaleY": [None, 2], "input1": [None, "cliA.root"],
+            "omit_sz": [True, False], "limit": [None, 0, 100000],
+            "processors": [None, 1, 2], "save_ranges": [None, "cli.json"],
+            "autoscaleN": [None, 2], "autoscaleX": [None, "off", "both"],
+            "input1": [None, "cliA.root"],
             "input2": [None, "cliB.root"], "label1": [None, "A"],
             "label2": [None, "B"],
         }
         cfg_choices = {
             "nbins": [None, 0, 25], "floor": [None, -9999.0],
             "ceiling": [None, 1e5], "omit_arrays": [None, True, False],
-            "autoscaleY": [None, 4], "input1": [None, "cfg1.root"],
+            "omit_sz": [None, True, False], "limit": [None, 0, 5000],
+            "processors": [None, 1, 2], "save_ranges": [None, "cfg.json"],
+            "autoscaleN": [None, 4], "autoscaleX": [None, "left", "right"],
+            "input1": [None, "cfg1.root"],
             "input2": [None, "cfg2.root"], "label1": [None, "cfgL1"],
             "label2": [None, "cfgL2"],
         }

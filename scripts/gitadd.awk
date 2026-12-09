@@ -1,0 +1,1 @@
+/modified/ {print "git add ", $2}
